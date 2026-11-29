@@ -62,6 +62,16 @@ from .miot_storage import MIoTStorage
 _LOGGER = logging.getLogger(__name__)
 
 
+def _valid_description(desc: Optional[str]) -> Optional[str]:
+    """Return description if usable, or None for empty/'NA' placeholders."""
+    if not isinstance(desc, str):
+        return None
+    stripped = desc.strip()
+    if not stripped or stripped == 'NA':
+        return None
+    return desc
+
+
 class MIoTSpecValueRange:
     """MIoT SPEC value range class."""
     min_: int
@@ -896,7 +906,7 @@ class _MIoTSpecMultiLang:
                 trans_cache.update(trans_local[DEFAULT_INTEGRATION_LANGUAGE])
         trans_data: dict[str, str] = {}
         for tag, value in trans_cache.items():
-            if value is None or value.strip() == '':
+            if _valid_description(value) is None:
                 continue
             # The dict key is like:
             # 'service:002:property:001:valuelist:000' or
@@ -1421,7 +1431,9 @@ class MIoTSpecParser:
             description=instance['description'],
             description_trans=(
                 self._std_lib.device_translate(key=':'.join(urn_strs[:5])) or
-                instance['description'] or urn_strs[3]))
+                _valid_description(instance['description']) or
+                urn_strs[3] or
+                instance['description']))
         urn_service_instance = instance.get('services', [])
         # set spec instance in spec_add.json as not being filtered.
         custom_service_instance = self._spec_add.get_service_add()
@@ -1461,7 +1473,9 @@ class MIoTSpecParser:
             spec_service.description_trans = (
                 self._multi_lang.translate(f's:{service["iid"]}') or
                 self._std_lib.service_translate(key=':'.join(type_strs[:5])) or
-                service['description'] or spec_service.name)
+                _valid_description(service['description']) or
+                spec_service.name or
+                service['description'])
             # Parse service property
             for property_ in service.get('properties', []):
                 if ('iid' not in property_ or 'type' not in property_ or
@@ -1494,7 +1508,9 @@ class MIoTSpecParser:
                         f'p:{service["iid"]}:{property_["iid"]}') or
                     self._std_lib.property_translate(
                         key=':'.join(p_type_strs[:5])) or
-                    property_['description'] or spec_prop.name)
+                    _valid_description(property_['description']) or
+                    spec_prop.name or
+                    property_['description'])
                 # Modify value-list before translation
                 v_list: list[dict] = self._spec_modify.get_prop_value_list(
                     siid=service['iid'], piid=property_['iid'])
@@ -1502,7 +1518,7 @@ class MIoTSpecParser:
                     v_list = property_['value-list']
                 if v_list is not None:
                     for index, v in enumerate(v_list):
-                        if v['description'].strip() == '':
+                        if _valid_description(v['description']) is None:
                             v['description'] = f'v_{v["value"]}'
                         v['name'] = v['description']
                         v['description'] = (self._multi_lang.translate(
@@ -1569,7 +1585,8 @@ class MIoTSpecParser:
                     self._multi_lang.translate(
                         f'e:{service["iid"]}:{event["iid"]}') or
                     self._std_lib.event_translate(key=':'.join(e_type_strs[:5]))
-                    or event['description'] or spec_event.name)
+                    or _valid_description(event['description'])
+                    or spec_event.name or event['description'])
                 arg_list: list[MIoTSpecProperty] = []
                 for piid in event['arguments']:
                     for prop in spec_service.properties:
@@ -1602,7 +1619,9 @@ class MIoTSpecParser:
                         f'a:{service["iid"]}:{action["iid"]}') or
                     self._std_lib.action_translate(
                         key=':'.join(a_type_strs[:5])) or
-                    action['description'] or spec_action.name)
+                    _valid_description(action['description']) or
+                    spec_action.name or
+                    action['description'])
                 in_list: list[MIoTSpecProperty] = []
                 for piid in action['in']:
                     for prop in spec_service.properties:
