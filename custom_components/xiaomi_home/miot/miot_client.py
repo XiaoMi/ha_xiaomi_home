@@ -174,6 +174,10 @@ class MIoTClient:
     _persistence_notify: Callable[[str, Optional[str], Optional[str]], None]
     # Device list changed notify
     _show_devices_changed_notify_timer: Optional[asyncio.TimerHandle]
+    # Central hub gateway disconnect notify
+    _CENTRAL_DISCONNECT_NOTIFY_DELAY_SEC: float = 120
+    _central_disconnect_notify_timer: Optional[asyncio.TimerHandle]
+    _central_disconnect_notify_shown: bool
     # Display devices changed notify
     _display_devs_notify: list[str]
     _display_notify_content_hash: Optional[int]
@@ -245,6 +249,8 @@ class MIoTClient:
 
         self._persistence_notify = None
         self._show_devices_changed_notify_timer = None
+        self._central_disconnect_notify_timer = None
+        self._central_disconnect_notify_shown = False
 
         self._display_devs_notify = entry_data.get(
             'display_devices_changed_notify', ['add', 'del', 'offline'])
@@ -428,11 +434,17 @@ class MIoTClient:
         if self._show_devices_changed_notify_timer:
             self._show_devices_changed_notify_timer.cancel()
             self._show_devices_changed_notify_timer = None
+        if self._central_disconnect_notify_timer:
+            self._central_disconnect_notify_timer.cancel()
+            self._central_disconnect_notify_timer = None
+        self._central_disconnect_notify_shown = False
         await self._oauth.deinit_async()
         await self._http.deinit_async()
         # Remove notify
         self._persistence_notify(
             self.__gen_notify_key('dev_list_changed'), None, None)
+        self._persistence_notify(
+            self.__gen_notify_key('central_state_changed'), None, None)
         self.__show_client_error_notify(
             message=None, notify_key='oauth_info')
         self.__show_client_error_notify(
@@ -1140,7 +1152,8 @@ class MIoTClient:
             _LOGGER.info(
                 'local mips state changed, mips not exist, %s', group_id)
             # The connection to the central hub gateway is definitely broken.
-            self.__show_central_state_changed_notify(False)
+            self.__show_central_state_changed_notify(
+                connected=False, group_id=group_id)
             return
         if state:
             # Connected
@@ -1174,7 +1187,8 @@ class MIoTClient:
                 if sub and sub.handler:
                     sub.handler(did, MIoTDeviceState.OFFLINE, sub.handler_ctx)
             self.__request_show_devices_changed_notify()
-        self.__show_central_state_changed_notify(state)
+        self.__show_central_state_changed_notify(
+            connected=state, group_id=group_id)
 
     @final
     async def __on_miot_lan_state_change(self, state: bool) -> None:
@@ -1966,22 +1980,53 @@ class MIoTClient:
             delay_sec, self.__show_devices_changed_notify)
 
     @final
-    def __show_central_state_changed_notify(self, connected: bool) -> None:
-        conn_status: str = (
-            self._i18n.translate('miot.client.central_state_connected')
-            if connected else
-            self._i18n.translate('miot.client.central_state_disconnected'))
+    def __show_central_disconnected_notify(self) -> None:
+        self._central_disconnect_notify_timer = None
+        if self._persistence_notify is None:
+            return
+        self._central_disconnect_notify_shown = True
         self._persistence_notify(
             self.__gen_notify_key('central_state_changed'),
             self._i18n.translate('miot.client.central_state_changed_title'),
-            self._i18n.translate(key='miot.client.central_state_changed',
+            self._i18n.translate(
+                key='miot.client.central_state_changed',
                 replace={
                     'nick_name': self._entry_data.get(
-                                'nick_name', DEFAULT_NICK_NAME),
+                        'nick_name', DEFAULT_NICK_NAME),
                     'uid': self._uid,
                     'cloud_server': self._cloud_server,
-                    'conn_status': conn_status
+                    'conn_status': self._i18n.translate(
+                        'miot.client.central_state_disconnected')
                 }))
+
+    @final
+    def __show_central_state_changed_notify(
+        self, connected: bool, group_id: Optional[str] = None
+    ) -> None:
+        if connected:
+            if any(
+                gid != group_id and not mips.mips_state
+                for gid, mips in self._mips_local.items()
+            ):
+                return
+            if self._central_disconnect_notify_timer:
+                self._central_disconnect_notify_timer.cancel()
+                self._central_disconnect_notify_timer = None
+            if self._central_disconnect_notify_shown:
+                self._central_disconnect_notify_shown = False
+                if self._persistence_notify is not None:
+                    self._persistence_notify(
+                        self.__gen_notify_key('central_state_changed'),
+                        None, None)
+            return
+        if (
+            self._central_disconnect_notify_shown
+            or self._central_disconnect_notify_timer
+        ):
+            return
+        self._central_disconnect_notify_timer = self._main_loop.call_later(
+            self._CENTRAL_DISCONNECT_NOTIFY_DELAY_SEC,
+            self.__show_central_disconnected_notify)
 
 @staticmethod
 async def get_miot_instance_async(
