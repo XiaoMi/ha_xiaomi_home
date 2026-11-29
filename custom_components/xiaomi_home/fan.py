@@ -105,6 +105,7 @@ class Fan(MIoTServiceEntity, FanEntity):
     _speed_step: int
     _speed_names: Optional[list]
     _speed_name_map: Optional[dict[int, str]]
+    _last_invalid_fan_level: Any
     _mode_map: Optional[dict[Any, Any]]
 
     def __init__(
@@ -128,6 +129,7 @@ class Fan(MIoTServiceEntity, FanEntity):
         self._speed_step = 1
         self._speed_names = []
         self._speed_name_map = {}
+        self._last_invalid_fan_level = None
 
         self._mode_map = None
 
@@ -306,16 +308,27 @@ class Fan(MIoTServiceEntity, FanEntity):
     @property
     def percentage(self) -> Optional[int]:
         """Return the current percentage of the fan speed."""
+        if not self._prop_fan_level:
+            return None
         fan_level = self.get_prop_value(prop=self._prop_fan_level)
         if fan_level is None:
             return None
         if self._speed_names and self._speed_name_map:
+            speed_name = self.get_map_value(
+                map_=self._speed_name_map, key=fan_level)
+            if speed_name is None:
+                if fan_level != self._last_invalid_fan_level:
+                    self._last_invalid_fan_level = fan_level
+                    _LOGGER.warning(
+                        'unknown fan-level value %s for %s',
+                        fan_level, self.entity_id)
+                return None
+            self._last_invalid_fan_level = None
             return ordered_list_item_to_percentage(
-                self._speed_names, self._speed_name_map[fan_level])
-        else:
-            return ranged_value_to_percentage(
-                low_high_range=(self._speed_min, self._speed_max),
-                value=fan_level)
+                self._speed_names, speed_name)
+        return ranged_value_to_percentage(
+            low_high_range=(self._speed_min, self._speed_max),
+            value=fan_level)
 
     @property
     def oscillating(self) -> Optional[bool]:
