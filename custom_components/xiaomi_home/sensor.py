@@ -50,6 +50,7 @@ import logging
 from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import MAX_LENGTH_STATE_STATE
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.components.sensor import SensorEntity, SensorDeviceClass
@@ -120,6 +121,15 @@ class Sensor(MIoTPropertyEntity, SensorEntity):
             self._attr_icon = spec.icon
 
     @property
+    def extra_state_attributes(self) -> dict[str, Any] | None:
+        """Return the full value when the string state is truncated."""
+        attributes = super().extra_state_attributes
+        if (not self._value_list and isinstance(self._value, str) and
+                len(self._value) > MAX_LENGTH_STATE_STATE):
+            return {**(attributes or {}), 'full_value': self._value}
+        return attributes
+
+    @property
     def native_value(self) -> Any:
         """Return the current value of the sensor."""
         if self._value_range and isinstance(self._value, (int, float)):
@@ -133,5 +143,5 @@ class Sensor(MIoTPropertyEntity, SensorEntity):
         if self._value_list:
             return self.get_vlist_description(self._value)
         if isinstance(self._value, str):
-            return self._value[:255]
+            return self._value[:MAX_LENGTH_STATE_STATE]
         return self._value
