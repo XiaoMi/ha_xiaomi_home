@@ -146,6 +146,53 @@ def to_valid_entity_id(entity_id: str) -> str:
     return f'{domain}.{slugify_name(object_id)}'
 
 
+def build_event_arguments_map(
+    arguments: list[MIoTSpecProperty],
+) -> dict[int, str]:
+    """Build a unique piid -> attribute key map for event arguments.
+
+    Keeps translated descriptions unchanged when unique. When multiple
+    arguments share the same translated description (for example, 'NA'), falls
+    back to each property's spec name and appends the piid if still colliding.
+    """
+    if not arguments:
+        return {}
+    result: dict[int, str] = {}
+    label_counts: dict[str, int] = {}
+    for prop in arguments:
+        label = prop.description_trans or prop.name or f'piid_{prop.iid}'
+        result[prop.iid] = label
+        label_counts[label] = label_counts.get(label, 0) + 1
+
+    # Fast path when every argument already has a distinct label.
+    if len(label_counts) == len(result):
+        return result
+
+    used_keys: set[str] = {
+        label for label, count in label_counts.items() if count == 1
+    }
+    fallback_counts: dict[str, int] = {}
+    fallbacks: list[tuple[MIoTSpecProperty, str]] = []
+    for prop in arguments:
+        label = result[prop.iid]
+        if label_counts[label] == 1:
+            continue
+        fallback = prop.name or label
+        fallbacks.append((prop, fallback))
+        fallback_counts[fallback] = fallback_counts.get(fallback, 0) + 1
+
+    for prop, key in fallbacks:
+        if fallback_counts[key] == 1 and key not in used_keys:
+            final_key = key
+        else:
+            final_key = f'{key}_{prop.iid}'
+            while final_key in used_keys:
+                final_key = f'{final_key}_{prop.iid}'
+        used_keys.add(final_key)
+        result[prop.iid] = final_key
+    return result
+
+
 class MIoTEntityData:
     """MIoT Entity Data."""
     platform: str
@@ -962,6 +1009,7 @@ class MIoTServiceEntity(Entity):
 
     _event_occurred_handler: Optional[
         Callable[[MIoTSpecEvent, dict], None]]
+    _event_arguments_map: dict[tuple[int, int], dict[int, str]]
     _prop_changed_subs: dict[
         MIoTSpecProperty, Callable[[MIoTSpecProperty, Any], None]]
 
@@ -1010,6 +1058,11 @@ class MIoTServiceEntity(Entity):
         self._attr_available = miot_device.online
 
         self._event_occurred_handler = None
+        self._event_arguments_map = {
+            (event.service.iid, event.iid): build_event_arguments_map(
+                event.argument)
+            for event in entity_data.events
+        }
         self._prop_changed_subs = {}
         self._pending_write_ha_state_timer = None
         _LOGGER.info(
@@ -1230,12 +1283,19 @@ class MIoTServiceEntity(Entity):
                 or event.service.iid != params['siid']
             ):
                 continue
+            arg_map = self._event_arguments_map.get(
+                (event.service.iid, event.iid))
+            if arg_map is None:
+                arg_map = build_event_arguments_map(event.argument)
+                self._event_arguments_map[
+                    (event.service.iid, event.iid)] = arg_map
             trans_arg = {}
             for item in params['arguments']:
-                for prop in event.argument:
-                    if prop.iid == item['piid']:
-                        trans_arg[prop.description_trans] = item['value']
-                        break
+                if 'value' not in item or 'piid' not in item:
+                    continue
+                arg_key = arg_map.get(item['piid'])
+                if arg_key is not None:
+                    trans_arg[arg_key] = item['value']
             self._event_occurred_handler(event, trans_arg)
             break
 
@@ -1462,9 +1522,7 @@ class MIoTEventEntity(Entity):
         self._attr_available = miot_device.online
         self._attr_event_types = [spec.description_trans]
 
-        self._arguments_map = {}
-        for prop in spec.argument:
-            self._arguments_map[prop.iid] = prop.description_trans
+        self._arguments_map = build_event_arguments_map(spec.argument)
         self._state_sub_id = 0
         self._value_sub_id = 0
 
@@ -1516,7 +1574,7 @@ class MIoTEventEntity(Entity):
                 ):
                     # Dirty fix for cloud multi-arguments
                     trans_arg = {
-                        prop.description_trans: item['value'][index]
+                        self._arguments_map[prop.iid]: item['value'][index]
                         for index, prop in enumerate(self.spec.argument)
                     }
                     break
