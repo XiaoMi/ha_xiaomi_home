@@ -53,6 +53,7 @@ import shutil
 import time
 import traceback
 import hashlib
+import tempfile  # [atomic-write-patch]
 from datetime import datetime, timezone
 from enum import Enum, auto
 from pathlib import Path
@@ -220,10 +221,25 @@ class MIoTStorage:
                     'save error, unsupported data type, %s',
                     type(data).__name__)
                 return False
-            with open(full_path, 'wb') as w_file:
-                w_file.write(w_bytes)
-                if with_hash:
-                    w_file.write(hashlib.sha256(w_bytes).digest())
+            # [atomic-write-patch] 先写临时文件再原子替换，避免磁盘满时
+            # open('wb') 截断原文件导致 token 永久丢失。
+            tmp_fd, tmp_path = tempfile.mkstemp(
+                dir=os.path.dirname(full_path), prefix='.miot_tmp_')
+            try:
+                with os.fdopen(tmp_fd, 'wb') as w_file:
+                    w_file.write(w_bytes)
+                    if with_hash:
+                        w_file.write(hashlib.sha256(w_bytes).digest())
+                    w_file.flush()
+                    os.fsync(w_file.fileno())
+                os.replace(tmp_path, full_path)
+            except Exception:
+                if os.path.exists(tmp_path):
+                    try:
+                        os.unlink(tmp_path)
+                    except OSError:
+                        pass
+                raise
             return True
         except (OSError, TypeError) as e:
             _LOGGER.error('save error, %s, %s', e, traceback.format_exc())
