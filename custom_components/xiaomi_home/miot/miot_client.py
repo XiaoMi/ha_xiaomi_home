@@ -673,9 +673,10 @@ class MIoTClient:
                  'home_id': home_id, 'owner_uid': owner,
                  'room_id': scene.room_id} for scene in scenes.values()]
             self.__request_scene_route_refresh(home.get('group_id'))
-        self._manual_scenes = updated
         self._scene_metadata_owners = owners
-        self.__notify_manual_scene_state()
+        if updated != self._manual_scenes:
+            self._manual_scenes = updated
+            self.__notify_manual_scene_state()
         if cache_only or saved == homes:
             return
         if incomplete and homes is None:
