@@ -97,7 +97,7 @@ async def async_setup_entry(
                     await platform.async_remove_entity(entity.entity_id)
         registry = entity_registry.async_get(hass)
         occupied = set(registry.entities) | set(hass.states.async_entity_ids())
-        added = []
+        added: dict[str, ManualScene] = {}
         for key, scene in sorted(scenes.items()):
             if key in entities:
                 continue
@@ -119,11 +119,12 @@ async def async_setup_entry(
                     entity.entity_id = f'{base}_{suffix}'
                     suffix += 1
             occupied.add(entity.entity_id)
-            entities[key] = entity
-            added.append(entity)
+            added[key] = entity
         if added:
+            # Commit the batch only after all registry owners are checked.
+            entities.update(added)
             # Reconcile later metadata only after registration has finished.
-            await platform.async_add_entities(added)
+            await platform.async_add_entities(added.values())
 
     @callback
     def schedule_sync() -> None:
