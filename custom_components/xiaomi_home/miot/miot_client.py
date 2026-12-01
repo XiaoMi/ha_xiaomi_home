@@ -736,9 +736,25 @@ class MIoTClient:
     def manual_scene_available(self, key: str) -> bool:
         return self.manual_scene_route(key) is not None
 
+    def __update_scene_route_ids(
+        self, group: str, route: _MIoTSceneRoute,
+        scene_ids: Optional[frozenset[str]]
+    ) -> None:
+        """Update local eligibility and notify affected scenes in this group."""
+        changed_ids = (route.scene_ids or frozenset()) ^ (
+            scene_ids or frozenset())
+        route.scene_ids = scene_ids
+        if not changed_ids:
+            return
+        for key, handler in list(self._scene_state_subs.items()):
+            scene = self._manual_scenes.get(key)
+            if (scene and scene.scene_id in changed_ids
+                    and calc_group_id(scene.owner_uid, scene.home_id) == group):
+                handler()
+
     def __invalidate_scene_route(self, group: str) -> Optional[asyncio.Task]:
-        self._scene_routes.pop(group, None)
-        self.__notify_manual_scene_state()
+        if route := self._scene_routes.pop(group, None):
+            self.__update_scene_route_ids(group, route, None)
         task = self._scene_route_tasks.get(group)
         if task and not task.cancelling():
             task.cancel()
@@ -770,9 +786,9 @@ class MIoTClient:
                     or not route.client.mips_state
                     or route.generation != route.client.connection_generation):
                 return
-            route.scene_ids = (frozenset(ids) if ids is not None
-                               and not route.refresh.is_set() else None)
-            self.__notify_manual_scene_state()
+            self.__update_scene_route_ids(
+                group, route, frozenset(ids) if ids is not None
+                and not route.refresh.is_set() else None)
             if ids is None:
                 now = self._main_loop.time()
                 if failed_since is None:
@@ -802,8 +818,7 @@ class MIoTClient:
                 pass
             # Eligibility expires before querying; failures cannot keep an
             # indefinitely stale positive or negative list alive.
-            route.scene_ids = None
-            self.__notify_manual_scene_state()
+            self.__update_scene_route_ids(group, route, None)
 
     def __request_scene_route_refresh(self, group: Optional[str]) -> None:
         if (not self._manual_scenes_enabled or self._ctrl_mode != CtrlMode.AUTO
@@ -817,6 +832,8 @@ class MIoTClient:
         client = self._mips_local.get(group)
         if client is None or not client.mips_state:
             return
+        if previous_route := self._scene_routes.get(group):
+            self.__update_scene_route_ids(group, previous_route, None)
         route = _MIoTSceneRoute(
             client=client, generation=client.connection_generation)
         self._scene_routes[group] = route
@@ -839,8 +856,7 @@ class MIoTClient:
         group = calc_group_id(scene.owner_uid, scene.home_id)
         route = self._scene_routes.get(group)
         if route is not None and route is failed_route:
-            route.scene_ids = None
-            self.__notify_manual_scene_state()
+            self.__update_scene_route_ids(group, route, None)
             # Wake the single read task after its cooldown, never replay exec.
             route.refresh.set()
             self.__request_scene_route_refresh(group)
