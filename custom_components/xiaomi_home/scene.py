@@ -92,7 +92,8 @@ async def async_setup_entry(
         for key in list(entities):
             if key not in scenes:
                 entity = entities.pop(key)
-                if entity.entity_id in platform.entities:
+                # A disabled scene may retain an ID now used by another entity.
+                if platform.entities.get(entity.entity_id) is entity:
                     await platform.async_remove_entity(entity.entity_id)
         registry = entity_registry.async_get(hass)
         occupied = set(registry.entities) | set(hass.states.async_entity_ids())
