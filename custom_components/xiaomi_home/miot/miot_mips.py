@@ -318,7 +318,7 @@ class _MipsClient(ABC):
             bool: True: connected, False: disconnected
         """
         if self._mqtt:
-            return self._mqtt.is_connected()
+            return self._mqtt_state and self._mqtt.is_connected()
         return False
 
     def connect(self, thread_name: Optional[str] = None) -> None:
