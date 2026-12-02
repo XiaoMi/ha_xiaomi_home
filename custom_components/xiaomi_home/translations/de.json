@@ -125,7 +125,9 @@
                     "update_trans_rules": "Entitätskonvertierungsregeln aktualisieren",
                     "update_lan_ctrl_config": "LAN-Steuerungskonfiguration aktualisieren",
                     "network_detect_config": "Integrierte Netzwerkkonfiguration",
-                    "cover_dead_zone_width": "Die Breite des toten Winkels des Vorhangs"
+                    "cover_dead_zone_width": "Die Breite des toten Winkels des Vorhangs",
+                    "device_availability_polling": "Periodically refresh device availability",
+                    "device_availability_poll_interval": "Availability refresh interval (seconds)"
                 }
             },
             "update_user_info": {

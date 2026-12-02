@@ -125,7 +125,9 @@
                     "update_trans_rules": "Varlık dönüştürme kurallarını güncelle",
                     "update_lan_ctrl_config": "LAN kontrol yapılandırmasını güncelle",
                     "network_detect_config": "Entegre ağ yapılandırması",
-                    "cover_dead_zone_width": "Perde ölü bölge genişliği"
+                    "cover_dead_zone_width": "Perde ölü bölge genişliği",
+                    "device_availability_polling": "Periodically refresh device availability",
+                    "device_availability_poll_interval": "Availability refresh interval (seconds)"
                 }
             },
             "update_user_info": {

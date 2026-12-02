@@ -125,7 +125,9 @@
                     "update_trans_rules": "Werk entiteitsconversieregels bij",
                     "update_lan_ctrl_config": "Werk LAN controleconfiguratie bij",
                     "network_detect_config": "Geïntegreerde Netwerkconfiguratie",
-                    "cover_dead_zone_width": "Breedte van de dode hoek van het gordijn"
+                    "cover_dead_zone_width": "Breedte van de dode hoek van het gordijn",
+                    "device_availability_polling": "Periodically refresh device availability",
+                    "device_availability_poll_interval": "Availability refresh interval (seconds)"
                 }
             },
             "update_user_info": {

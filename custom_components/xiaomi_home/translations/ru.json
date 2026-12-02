@@ -125,7 +125,9 @@
                     "update_trans_rules": "Обновить правила преобразования сущностей",
                     "update_lan_ctrl_config": "Обновить конфигурацию управления LAN",
                     "network_detect_config": "Интегрированная Сетевая Конфигурация",
-                    "cover_dead_zone_width": "Ширина «мертвой зоны» шторы"
+                    "cover_dead_zone_width": "Ширина «мертвой зоны» шторы",
+                    "device_availability_polling": "Periodically refresh device availability",
+                    "device_availability_poll_interval": "Availability refresh interval (seconds)"
                 }
             },
             "update_user_info": {

@@ -64,7 +64,10 @@ from .const import (
     DEFAULT_CTRL_MODE, DEFAULT_INTEGRATION_LANGUAGE, DEFAULT_NICK_NAME, DOMAIN,
     MIHOME_CERT_EXPIRE_MARGIN, NETWORK_REFRESH_INTERVAL,
     OAUTH2_CLIENT_ID, SUPPORT_CENTRAL_GATEWAY_CTRL,
-    DEFAULT_COVER_DEAD_ZONE_WIDTH)
+    DEFAULT_COVER_DEAD_ZONE_WIDTH,
+    DEFAULT_DEVICE_AVAILABILITY_POLL_INTERVAL,
+    MIN_DEVICE_AVAILABILITY_POLL_INTERVAL,
+    MAX_DEVICE_AVAILABILITY_POLL_INTERVAL)
 from .miot_cloud import MIoTHttpClient, MIoTOauthClient
 from .miot_error import MIoTClientError, MIoTErrorCode
 from .miot_mips import (
@@ -165,6 +168,10 @@ class MIoTClient:
     _refresh_token_timer: Optional[asyncio.TimerHandle]
     _refresh_cert_timer: Optional[asyncio.TimerHandle]
     _refresh_cloud_devices_timer: Optional[asyncio.TimerHandle]
+    _refresh_cloud_devices_lock: asyncio.Lock
+    _refresh_cloud_devices_task: Optional[asyncio.Task]
+    _refresh_cloud_devices_stopped: bool
+    _cloud_state_revision: int
     # Refresh prop
     _refresh_props_list: dict[str, dict]
     _refresh_props_timer: Optional[asyncio.TimerHandle]
@@ -237,6 +244,10 @@ class MIoTClient:
         self._refresh_token_timer = None
         self._refresh_cert_timer = None
         self._refresh_cloud_devices_timer = None
+        self._refresh_cloud_devices_lock = asyncio.Lock()
+        self._refresh_cloud_devices_task = None
+        self._refresh_cloud_devices_stopped = False
+        self._cloud_state_revision = 0
 
         # Refresh prop
         self._refresh_props_list = {}
@@ -378,6 +389,19 @@ class MIoTClient:
         _LOGGER.info('init_async, %s, %s', self._uid, self._cloud_server)
 
     async def deinit_async(self) -> None:
+        self._refresh_cloud_devices_stopped = True
+        if self._refresh_cloud_devices_timer:
+            self._refresh_cloud_devices_timer.cancel()
+            self._refresh_cloud_devices_timer = None
+        if self._refresh_cloud_devices_task:
+            self._refresh_cloud_devices_task.cancel()
+            try:
+                await self._refresh_cloud_devices_task
+            except asyncio.CancelledError:
+                pass
+        # Pending refreshes must observe the stopped flag before HTTP teardown.
+        async with self._refresh_cloud_devices_lock:
+            pass
         self._network.unsub_network_status(
             key=f'{self._uid}-{self._cloud_server}')
         # Cancel refresh props
@@ -1032,6 +1056,7 @@ class MIoTClient:
 
     @final
     async def __on_network_status_changed(self, status: bool) -> None:
+        self._cloud_state_revision += 1
         _LOGGER.info('network status changed, %s', status)
         if status:
             # Check auth_info
@@ -1096,6 +1121,7 @@ class MIoTClient:
     async def __on_mips_cloud_state_changed(
         self, key: str, state: bool
     ) -> None:
+        self._cloud_state_revision += 1
         _LOGGER.info('cloud mips state changed, %s, %s', key, state)
         if state:
             # Connect
@@ -1228,6 +1254,7 @@ class MIoTClient:
     def __on_cloud_device_state_changed(
         self, did: str, state: MIoTDeviceState, ctx: Any
     ) -> None:
+        self._cloud_state_revision += 1
         _LOGGER.info('cloud device state changed, %s, %s', did, state)
         cloud_device = self._device_list_cloud.get(did, None)
         if not cloud_device:
@@ -1393,6 +1420,7 @@ class MIoTClient:
         """Update cloud devices.
         NOTICE: This function will operate the cloud_list
         """
+        self._cloud_state_revision += 1
         # MIoT cloud may not publish the online state updating message
         # for the BLE device. Assume that all BLE devices are online.
         # MIoT cloud does not publish the online state updating message for the
@@ -1419,8 +1447,13 @@ class MIoTClient:
             else:
                 # Device deleted
                 self._device_list_cloud[did]['online'] = None
-            if cloud_state_old == cloud_state_new:
-                # Cloud online status no change
+            if (
+                cloud_state_old == cloud_state_new
+                and state_old == self.__check_device_state(
+                    cloud_state_new,
+                    self._device_list_gateway.get(did, {}).get('online', False),
+                    self._device_list_lan.get(did, {}).get('online', False))
+            ):
                 continue
             # Update sub from
             self.__update_device_msg_sub(did=did)
@@ -1448,65 +1481,160 @@ class MIoTClient:
         ):
             _LOGGER.error('save device list to cache failed')
 
-    @final
-    async def __refresh_cloud_devices_async(self) -> None:
-        _LOGGER.debug(
-            'refresh cloud devices, %s, %s', self._uid, self._cloud_server)
-        if self._refresh_cloud_devices_timer:
-            self._refresh_cloud_devices_timer.cancel()
-            self._refresh_cloud_devices_timer = None
-        try:
-            result = await self._http.get_devices_async(
-                home_ids=list(self._entry_data.get('home_selected', {}).keys()))
-        except Exception as err:  # pylint: disable=broad-exception-caught
-            _LOGGER.error('refresh cloud devices failed, %s', err)
-            self._refresh_cloud_devices_timer = self._main_loop.call_later(
-                REFRESH_CLOUD_DEVICES_RETRY_DELAY,
-                lambda: self._main_loop.create_task(
-                    self.__refresh_cloud_devices_async()))
-            return
-        if not result and 'devices' not in result:
-            self.__show_client_error_notify(
-                message=self._i18n.translate(
-                    'miot.client.device_cloud_error'),  # type: ignore
-                notify_key='device_cloud')
-            return
-        else:
-            self.__show_client_error_notify(
-                message=None, notify_key='device_cloud')
-        cloud_list: dict[str, dict] = result['devices']
-        await self.__update_devices_from_cloud_async(cloud_list=cloud_list)
-        # Update lan device
+    def __availability_poll_interval(self) -> Optional[int]:
+        """Return the configured interval, or None when polling is disabled."""
+        if not self._entry_data.get('device_availability_polling', False):
+            return None
+        interval = self._entry_data.get(
+            'device_availability_poll_interval',
+            DEFAULT_DEVICE_AVAILABILITY_POLL_INTERVAL)
         if (
-            self._ctrl_mode == CtrlMode.AUTO
-            and self._miot_lan.init_done
+            isinstance(interval, bool) or not isinstance(interval, int)
+            or not MIN_DEVICE_AVAILABILITY_POLL_INTERVAL <= interval
+            <= MAX_DEVICE_AVAILABILITY_POLL_INTERVAL
         ):
-            self._miot_lan.update_devices(devices={
-                did: {
-                    'token': info['token'],
-                    'model': info['model'],
-                    'connect_type': info['connect_type']}
-                for did, info in self._device_list_cache.items()
-                if 'token' in info and 'connect_type' in info
-                and info['connect_type'] in [0, 8, 12, 23]
-            })
+            return DEFAULT_DEVICE_AVAILABILITY_POLL_INTERVAL
+        return interval
 
-        self.__request_show_devices_changed_notify()
+    @final
+    async def __refresh_cloud_devices_async(
+        self, reconcile_only: bool = False
+    ) -> None:
+        """Serialize discovery and optional status reconciliation."""
+        async with self._refresh_cloud_devices_lock:
+            if (self._refresh_cloud_devices_stopped
+                    or not self._network.network_status):
+                return
+            if self._refresh_cloud_devices_timer:
+                self._refresh_cloud_devices_timer.cancel()
+                self._refresh_cloud_devices_timer = None
+            interval = self.__availability_poll_interval()
+            if reconcile_only and interval is None:
+                return
+            self._refresh_cloud_devices_task = asyncio.current_task()
+            delay = interval
+            retry_discovery = False
+            revision = self._cloud_state_revision
+            try:
+                if reconcile_only:
+                    dids = list(self._device_list_cache)
+                    if not dids:
+                        return
+                    devices = await self._http.get_devices_with_dids_async(
+                        dids=dids)
+                else:
+                    result = await self._http.get_devices_async(
+                        home_ids=list(
+                            self._entry_data.get('home_selected', {}).keys()))
+                    devices = (
+                        result.get('devices')
+                        if isinstance(result, dict) else None)
+                if (self._refresh_cloud_devices_stopped
+                        or not self._network.network_status):
+                    return
+                if revision != self._cloud_state_revision:
+                    if not reconcile_only:
+                        retry_discovery = True
+                        delay = REFRESH_CLOUD_DEVICES_DELAY
+                    return
+                if not isinstance(devices, dict):
+                    raise MIoTClientError('invalid cloud device response')
+                if reconcile_only:
+                    valid = {
+                        did: info for did, info in devices.items()
+                        if did in self._device_list_cache
+                        and did in dids
+                        and isinstance(info, dict)
+                        and isinstance(info.get('online'), bool)
+                    }
+                    if valid:
+                        await self.__update_devices_from_cloud_async(
+                            cloud_list=valid, filter_dids=list(valid))
+                    _LOGGER.debug(
+                        'Device availability reconciled for %d devices',
+                        len(valid))
+                else:
+                    await self.__update_devices_from_cloud_async(
+                        cloud_list=devices)
+                    if self._refresh_cloud_devices_stopped:
+                        return
+                    self.__show_client_error_notify(
+                        message=None, notify_key='device_cloud')
+                    if (self._ctrl_mode == CtrlMode.AUTO
+                            and self._miot_lan.init_done):
+                        self._miot_lan.update_devices(devices={
+                            did: {
+                                'token': info['token'],
+                                'model': info['model'],
+                                'connect_type': info['connect_type']}
+                            for did, info in self._device_list_cache.items()
+                            if 'token' in info and 'connect_type' in info
+                            and info['connect_type'] in [0, 8, 12, 23]})
+                    self.__request_show_devices_changed_notify()
+            except Exception as err:  # pylint: disable=broad-exception-caught
+                _LOGGER.warning(
+                    'Cloud device refresh failed (%s); retrying later',
+                    type(err).__name__)
+                retry_discovery = not reconcile_only
+                delay = max(
+                    REFRESH_CLOUD_DEVICES_RETRY_DELAY, interval or 0)
+                self.__show_client_error_notify(
+                    message=self._i18n.translate(
+                        'miot.client.device_cloud_error'),
+                    notify_key='device_cloud')
+            finally:
+                self._refresh_cloud_devices_task = None
+                if (
+                    not self._refresh_cloud_devices_stopped
+                    and self._network.network_status
+                    and self._refresh_cloud_devices_timer is None
+                    and delay is not None
+                ):
+                    self._refresh_cloud_devices_timer = (
+                        self._main_loop.call_later(
+                            delay, lambda: self._main_loop.create_task(
+                                self.__refresh_cloud_devices_async(
+                                    reconcile_only=not retry_discovery))))
 
     @final
     async def __refresh_cloud_device_with_dids_async(
         self, dids: list[str]
     ) -> None:
-        _LOGGER.debug('refresh cloud device with dids, %s', dids)
-        cloud_list = await self._http.get_devices_with_dids_async(dids=dids)
-        if cloud_list is None:
-            _LOGGER.error('cloud http get_dev_list_async failed, %s', dids)
-            return
-        await self.__update_devices_from_cloud_async(
-            cloud_list=cloud_list, filter_dids=dids)
-        self.__request_show_devices_changed_notify()
+        """Refresh selected devices using the shared cloud request lock."""
+        async with self._refresh_cloud_devices_lock:
+            if (self._refresh_cloud_devices_stopped
+                    or not self._network.network_status):
+                return
+            self._refresh_cloud_devices_task = asyncio.current_task()
+            revision = self._cloud_state_revision
+            try:
+                devices = await self._http.get_devices_with_dids_async(
+                    dids=dids)
+                if (
+                    self._refresh_cloud_devices_stopped
+                    or not self._network.network_status
+                    or revision != self._cloud_state_revision
+                ):
+                    return
+                if not isinstance(devices, dict):
+                    return
+                valid = {
+                    did: info for did, info in devices.items()
+                    if did in self._device_list_cache and did in dids
+                    and isinstance(info, dict)
+                    and isinstance(info.get('online'), bool)
+                }
+                if valid:
+                    await self.__update_devices_from_cloud_async(
+                        cloud_list=valid, filter_dids=list(valid))
+                    self.__request_show_devices_changed_notify()
+            finally:
+                self._refresh_cloud_devices_task = None
 
     def __request_refresh_cloud_devices(self, immediately=False) -> None:
+        if (self._refresh_cloud_devices_stopped
+                or not self._network.network_status):
+            return
         _LOGGER.debug(
             'request refresh cloud devices, %s, %s',
             self._uid, self._cloud_server)
