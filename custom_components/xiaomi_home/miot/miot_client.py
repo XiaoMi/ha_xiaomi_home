@@ -70,7 +70,8 @@ from .const import (
     OAUTH2_CLIENT_ID, SEPARATED_SHARED_GROUP_ID, SUPPORT_CENTRAL_GATEWAY_CTRL,
     DEFAULT_COVER_DEAD_ZONE_WIDTH)
 from .miot_cloud import MIoTHttpClient, MIoTOauthClient
-from .miot_error import MIoTClientError, MIoTError, MIoTErrorCode
+from .miot_error import (
+    MIoTClientError, MIoTError, MIoTErrorCode, MIoTMipsRequestNotQueuedError)
 from .miot_mips import (
     MIoTDeviceState, MipsCloudClient, MipsDeviceState,
     MipsLocalClient)
@@ -89,6 +90,7 @@ REFRESH_CLOUD_DEVICES_DELAY = 6
 REFRESH_CLOUD_DEVICES_RETRY_DELAY = 60
 REFRESH_GATEWAY_DEVICES_DELAY = 3
 REFRESH_SCENES_INTERVAL = 600
+MANUAL_SCENE_ACTIVATION_TIMEOUT = 20
 REFRESH_SCENE_RETRY_DELAYS = (3, 15, 60, 300)
 SCENE_FAILURE_WARNING_DELAY = 120
 SCENE_FAILURE_WARNING_INTERVAL = 1800
@@ -728,7 +730,8 @@ class MIoTClient:
         if not self._manual_scenes_enabled or scene is None:
             return None
         home = self._entry_data['home_selected'].get(scene.home_id, {})
-        if home.get('uid') != scene.owner_uid:
+        if (home.get('uid') != scene.owner_uid
+                or home.get('group_id') == SEPARATED_SHARED_GROUP_ID):
             return None
         if self.__manual_scene_local_client(scene):
             return 'local'
@@ -852,11 +855,14 @@ class MIoTClient:
         task.add_done_callback(done)
 
     def __scene_rpc_failed(
-        self, scene: MIoTManualScene, failed_route: Optional[_MIoTSceneRoute]
+        self, scene: MIoTManualScene, failed_route: Optional[_MIoTSceneRoute],
+        failed_ids: Optional[frozenset[str]] = None
     ) -> None:
         group = calc_group_id(scene.owner_uid, scene.home_id)
         route = self._scene_routes.get(group)
-        if route is not None and route is failed_route:
+        # A newer list on this connection can outlive the failed activation.
+        if (route is not None and route is failed_route
+                and (failed_ids is None or route.scene_ids is failed_ids)):
             self.__update_scene_route_ids(group, route, None)
             # Wake the single read task after its cooldown, never replay exec.
             route.refresh.set()
@@ -873,42 +879,55 @@ class MIoTClient:
         self._scene_in_flight.add(key)
         task = asyncio.current_task()
         self._scene_exec_tasks.add(task)
+        deadline = self._main_loop.time() + MANUAL_SCENE_ACTIVATION_TIMEOUT
         try:
             local = (self.__manual_scene_local_client(scene)
                      if channel == 'local' else None)
             route = self._scene_routes.get(
                 calc_group_id(scene.owner_uid, scene.home_id))
+            scene_ids = route.scene_ids if route else None
             try:
                 if local:
-                    # Once exec starts, MQTT may queue it even if disconnected.
-                    result = await asyncio.wait_for(
-                        local.exec_action_group_list_async(
-                            scene.scene_id,
-                            expected_generation=route.generation), 12)
-                    code = (result.get('code')
-                            if isinstance(result, dict) else None)
-                    if (not isinstance(code, int) or isinstance(code, bool)
-                            or code not in (0, 1)):
-                        if (not isinstance(code, int) or isinstance(code, bool)
-                                or code in (
-                                    MIoTErrorCode.CODE_TIMEOUT.value,
-                                    MIoTErrorCode.CODE_MIPS_INVALID_RESULT.value
-                                )):
-                            self.__scene_rpc_failed(scene, route)
+                    timeout = min(12, deadline - self._main_loop.time())
+                    if timeout <= 0:
+                        raise MIoTClientError('scene_unavailable')
+                    try:
+                        result = await asyncio.wait_for(
+                            local.exec_action_group_list_async(
+                                scene.scene_id,
+                                expected_generation=route.generation,
+                                raise_on_unqueued=True), timeout)
+                    except MIoTMipsRequestNotQueuedError:
+                        self.__scene_rpc_failed(scene, route, scene_ids)
+                        local = None
+                        if self.manual_scene_route(key) != 'cloud':
+                            raise MIoTClientError('scene_unavailable') from None
+                        scene = self._manual_scenes[key]
+                    else:
+                        code = (result.get('code')
+                                if isinstance(result, dict) else None)
+                        valid_code = (isinstance(code, int)
+                                      and not isinstance(code, bool))
+                        if valid_code and code in (0, 1):
+                            return
+                        if not valid_code or code in (
+                                MIoTErrorCode.CODE_TIMEOUT.value,
+                                MIoTErrorCode.CODE_MIPS_INVALID_RESULT.value):
+                            self.__scene_rpc_failed(scene, route, scene_ids)
                         raise MIoTClientError('scene_result_unknown')
-                else:
-                    if not self._network.network_status:
-                        raise MIoTClientError('scene_unavailable') from None
-                    if not await asyncio.wait_for(
-                            self._http.run_manual_scene_async(
-                                scene.owner_uid, scene.home_id, scene.scene_id,
-                                scene.room_id), 20):
-                        raise MIoTClientError('scene_failed')
+                timeout = deadline - self._main_loop.time()
+                if timeout <= 0 or not self._network.network_status:
+                    raise MIoTClientError('scene_unavailable')
+                if not await asyncio.wait_for(
+                        self._http.run_manual_scene_async(
+                            scene.owner_uid, scene.home_id, scene.scene_id,
+                            scene.room_id), timeout):
+                    raise MIoTClientError('scene_failed')
             except MIoTClientError:
                 raise
             except (MIoTError, ClientError, TimeoutError, OSError, ValueError):
                 if local:
-                    self.__scene_rpc_failed(scene, route)
+                    self.__scene_rpc_failed(scene, route, scene_ids)
                 raise MIoTClientError('scene_result_unknown') from None
         finally:
             self._scene_in_flight.discard(key)

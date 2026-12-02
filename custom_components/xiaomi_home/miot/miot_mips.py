@@ -73,7 +73,8 @@ from .const import (
     MIHOME_MQTT_KEEPALIVE,
     DEFAULT_CLOUD_BROKER_HOST
 )
-from .miot_error import MIoTErrorCode, MIoTMipsError
+from .miot_error import (
+    MIoTErrorCode, MIoTMipsError, MIoTMipsRequestNotQueuedError)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -1466,12 +1467,14 @@ class MipsLocalClient(_MipsClient):
     @final
     async def exec_action_group_list_async(
         self, ag_id: str, timeout_ms: int = 10000,
-        expected_generation: Optional[int] = None
+        expected_generation: Optional[int] = None, *,
+        raise_on_unqueued: bool = False
     ) -> dict:
         result_obj = await self.__request_async(
             topic='proxy/execMijiaActionGroup',
             payload=json.dumps({'id': ag_id}),
-            timeout_ms=timeout_ms, expected_generation=expected_generation)
+            timeout_ms=timeout_ms, expected_generation=expected_generation,
+            raise_on_unqueued=raise_on_unqueued)
         if (isinstance(result_obj, dict) and 'error' not in result_obj
                 and ('code' not in result_obj or (
                     isinstance(result_obj['code'], int)
@@ -1724,18 +1727,25 @@ class MipsLocalClient(_MipsClient):
             self.__unreg_broadcast, topic)
         return True
 
+    @staticmethod
+    def __request_unqueued(raise_on_unqueued: bool) -> dict:
+        if raise_on_unqueued:
+            raise MIoTMipsRequestNotQueuedError('local request not queued')
+        return {'error': {'code': -10006}}
+
     @final
     async def __request_async(
         self, topic: str, payload: str, timeout_ms: int = 10000,
-        expected_generation: Optional[int] = None
+        expected_generation: Optional[int] = None, *,
+        raise_on_unqueued: bool = False
     ) -> dict:
         deadline = self.main_loop.time() + timeout_ms/1000
         generation = (self._reply_generation if expected_generation is None
                       else expected_generation)
         if generation != self._reply_generation:
-            return {'error': {'code': -10006}}
+            return self.__request_unqueued(raise_on_unqueued)
         if not self.mips_state:
-            return {'error': {'code': -10006}}
+            return self.__request_unqueued(raise_on_unqueued)
         if not self._reply_ready.is_set():
             self._internal_loop.call_soon_threadsafe(
                 self._mips_sub_internal, f'{self._did}/#')
@@ -1748,7 +1758,7 @@ class MipsLocalClient(_MipsClient):
                         (ready, disconnected), timeout=timeout_ms/1000,
                         return_when=asyncio.FIRST_COMPLETED)
                     if disconnected in done:
-                        return {'error': {'code': -10006}}
+                        return self.__request_unqueued(raise_on_unqueued)
                     if ready not in done:
                         raise TimeoutError
                 finally:
@@ -1757,18 +1767,18 @@ class MipsLocalClient(_MipsClient):
                     await asyncio.gather(
                         ready, disconnected, return_exceptions=True)
             except TimeoutError:
-                log = (self.log_debug
-                       if topic == 'proxy/getMijiaActionGroupList'
+                log = (self.log_debug if raise_on_unqueued
+                       or topic == 'proxy/getMijiaActionGroupList'
                        else self.log_error)
                 log(f'mips reply subscription not ready, '
                     f'generation={self._reply_generation}')
-                return {'error': {'code': -10006}}
+                return self.__request_unqueued(raise_on_unqueued)
         if (generation != self._reply_generation
                 or not self._reply_ready.is_set()):
-            return {'error': {'code': -10006}}
+            return self.__request_unqueued(raise_on_unqueued)
         remaining_ms = int((deadline-self.main_loop.time())*1000)
         if remaining_ms <= 0:
-            return {'error': {'code': -10006}}
+            return self.__request_unqueued(raise_on_unqueued)
         fut_handler: asyncio.Future = self.main_loop.create_future()
 
         def on_msg_reply(payload: str, ctx: Any):
