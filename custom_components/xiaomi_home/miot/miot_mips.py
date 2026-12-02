@@ -1468,13 +1468,15 @@ class MipsLocalClient(_MipsClient):
     async def exec_action_group_list_async(
         self, ag_id: str, timeout_ms: int = 10000,
         expected_generation: Optional[int] = None, *,
-        raise_on_unqueued: bool = False, queue_deadline: Optional[float] = None
+        raise_on_unqueued: bool = False,
+        get_queue_deadline: Optional[Callable[[], float]] = None
     ) -> dict:
         result_obj = await self.__request_async(
             topic='proxy/execMijiaActionGroup',
             payload=json.dumps({'id': ag_id}),
             timeout_ms=timeout_ms, expected_generation=expected_generation,
-            raise_on_unqueued=raise_on_unqueued, queue_deadline=queue_deadline)
+            raise_on_unqueued=raise_on_unqueued,
+            get_queue_deadline=get_queue_deadline)
         if (isinstance(result_obj, dict) and 'error' not in result_obj
                 and ('code' not in result_obj or (
                     isinstance(result_obj['code'], int)
@@ -1740,7 +1742,8 @@ class MipsLocalClient(_MipsClient):
     async def __request_async(
         self, topic: str, payload: str, timeout_ms: int = 10000,
         expected_generation: Optional[int] = None, *,
-        raise_on_unqueued: bool = False, queue_deadline: Optional[float] = None
+        raise_on_unqueued: bool = False,
+        get_queue_deadline: Optional[Callable[[], float]] = None
     ) -> dict:
         deadline = self.main_loop.time() + timeout_ms/1000
         generation = (self._reply_generation if expected_generation is None
@@ -1750,9 +1753,11 @@ class MipsLocalClient(_MipsClient):
         if not self.mips_state:
             return self.__request_unqueued(raise_on_unqueued)
         # A scene may expire while waiting to queue. Keep its reply budget.
-        ready_deadline = (min(deadline, queue_deadline)
-                          if queue_deadline is not None else deadline)
+        ready_deadline = (min(deadline, get_queue_deadline())
+                          if get_queue_deadline is not None else deadline)
         if not self._reply_ready.is_set():
+            if self.main_loop.time() >= ready_deadline:
+                return self.__request_unqueued(raise_on_unqueued)
             self._internal_loop.call_soon_threadsafe(
                 self._mips_sub_internal, f'{self._did}/#')
             try:
@@ -1780,6 +1785,8 @@ class MipsLocalClient(_MipsClient):
                 log(f'mips reply subscription not ready, '
                     f'generation={self._reply_generation}')
                 return self.__request_unqueued(raise_on_unqueued)
+            if get_queue_deadline is not None:
+                ready_deadline = min(ready_deadline, get_queue_deadline())
         if (generation != self._reply_generation
                 or not self._reply_ready.is_set()
                 or self.main_loop.time() >= ready_deadline):

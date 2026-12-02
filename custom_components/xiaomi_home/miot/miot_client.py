@@ -903,6 +903,17 @@ class MIoTClient:
             scene_ids = route.scene_ids if route else None
             try:
                 if local:
+                    # Renewing a list cannot extend an in-flight activation.
+                    valid_until = route.valid_until
+
+                    def get_queue_deadline() -> float:
+                        current = self._manual_scenes.get(key)
+                        if (self._manual_scenes_enabled and current
+                                and self.__manual_scene_local_client(
+                                    current) is local):
+                            return valid_until
+                        return 0
+
                     timeout = min(12, deadline - self._main_loop.time())
                     if timeout <= 0:
                         raise MIoTClientError('scene_unavailable')
@@ -912,9 +923,11 @@ class MIoTClient:
                                 scene.scene_id,
                                 expected_generation=route.generation,
                                 raise_on_unqueued=True,
-                                queue_deadline=route.valid_until), timeout)
+                                get_queue_deadline=get_queue_deadline), timeout)
                     except MIoTMipsRequestNotQueuedError:
-                        self.__scene_rpc_failed(scene, route, scene_ids)
+                        if (self._manual_scenes_enabled
+                                and key in self._manual_scenes):
+                            self.__scene_rpc_failed(scene, route, scene_ids)
                         local = None
                         if self.manual_scene_route(key) != 'cloud':
                             raise MIoTClientError('scene_unavailable') from None
