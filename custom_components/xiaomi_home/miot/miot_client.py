@@ -704,8 +704,19 @@ class MIoTClient:
         self._scene_state_subs.pop(key, None)
 
     def __notify_manual_scene_state(self) -> None:
-        for handler in list(self._scene_state_subs.values()):
+        for key, handler in list(self._scene_state_subs.items()):
+            self.__notify_scene_observer(key, handler)
+
+    def __notify_scene_observer(
+        self, key: str, handler: Callable[[], None]
+    ) -> None:
+        if self._scene_state_subs.get(key) is not handler:
+            return
+        try:
             handler()
+        except Exception as err:  # pylint: disable=broad-exception-caught
+            _LOGGER.error('Manual scene state observer failed (%s)',
+                          type(err).__name__)
 
     def __manual_scene_local_client(
         self, scene: MIoTManualScene
@@ -758,7 +769,7 @@ class MIoTClient:
             scene = self._manual_scenes.get(key)
             if scene is None or (scene.scene_id in changed_ids
                     and calc_group_id(scene.owner_uid, scene.home_id) == group):
-                handler()
+                self.__notify_scene_observer(key, handler)
 
     def __invalidate_scene_route(self, group: str) -> Optional[asyncio.Task]:
         if route := self._scene_routes.pop(group, None):
