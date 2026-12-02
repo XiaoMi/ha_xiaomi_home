@@ -89,7 +89,10 @@ from .miot.const import (
     INTEGRATION_LANGUAGES,
     SUPPORT_CENTRAL_GATEWAY_CTRL,
     NETWORK_REFRESH_INTERVAL,
-    MIHOME_CERT_EXPIRE_MARGIN
+    MIHOME_CERT_EXPIRE_MARGIN,
+    DEFAULT_DEVICE_AVAILABILITY_POLL_INTERVAL,
+    MIN_DEVICE_AVAILABILITY_POLL_INTERVAL,
+    MAX_DEVICE_AVAILABILITY_POLL_INTERVAL
 )
 from .miot.miot_cloud import MIoTHttpClient, MIoTOauthClient
 from .miot.common import get_system_info_str
@@ -1018,6 +1021,8 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
     _display_binary_mode: list[str]
     _display_devs_notify: list[str]
     _cover_dz_width: int
+    _device_availability_polling: bool
+    _device_availability_poll_interval: int
 
     _oauth_redirect_url_full: str
     _auth_info: dict
@@ -1077,6 +1082,11 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
             'display_binary_mode', ['text'])
         self._display_devs_notify = self._entry_data.get(
             'display_devices_changed_notify', ['add', 'del', 'offline'])
+        self._device_availability_polling = self._entry_data.get(
+            'device_availability_polling', False)
+        self._device_availability_poll_interval = self._entry_data.get(
+            'device_availability_poll_interval',
+            DEFAULT_DEVICE_AVAILABILITY_POLL_INTERVAL)
         self._home_selected_list = list(
             self._entry_data['home_selected'].keys())
         self._devices_filter = self._entry_data.get('devices_filter', {})
@@ -1341,6 +1351,16 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
                         'network_detect_config',
                         default=self._opt_network_detect_cfg  # type: ignore
                     ): bool,
+                    vol.Required(
+                        'device_availability_polling',
+                        default=self._device_availability_polling
+                    ): bool,
+                    vol.Required(
+                        'device_availability_poll_interval',
+                        default=self._device_availability_poll_interval
+                    ): vol.All(vol.Coerce(int), vol.Range(
+                        min=MIN_DEVICE_AVAILABILITY_POLL_INTERVAL,
+                        max=MAX_DEVICE_AVAILABILITY_POLL_INTERVAL)),
                     # Device info configure
                     vol.Required(
                         'update_devices',
@@ -1395,6 +1415,11 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
         if not await self._miot_network.get_network_status_async():
             raise AbortFlow(
                 reason='network_connect_error', description_placeholders={})
+        self._device_availability_polling = user_input.get(
+            'device_availability_polling', self._device_availability_polling)
+        self._device_availability_poll_interval = user_input.get(
+            'device_availability_poll_interval',
+            self._device_availability_poll_interval)
         self._lang_new = user_input.get(
             'integration_language', self._integration_language)
         self._update_user_info = user_input.get(
@@ -2034,6 +2059,14 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
             self._entry_data['display_binary_mode'] = (
                 self._display_binary_mode_new)
             self._need_reload = True
+        for key, value in (
+            ('device_availability_polling', self._device_availability_polling),
+            ('device_availability_poll_interval',
+             self._device_availability_poll_interval)
+        ):
+            if self._entry_data.get(key) != value:
+                self._entry_data[key] = value
+                self._need_reload = True
         # Update display_devices_changed_notify
         self._entry_data['display_devices_changed_notify'] = (
             self._display_devs_notify)

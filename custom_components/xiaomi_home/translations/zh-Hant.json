@@ -113,7 +113,7 @@
             },
             "config_options": {
                 "title": "配置選項",
-                "description": "### {nick_name} 您好！\r\n\r\n小米帳號ID：{uid}\r\n當前登錄區域：{cloud_server}\r\n集成實例ID：{instance_id}\r\n\r\n請勾選需要重新配置的選項，然後點擊“下一步”。",
+                "description": "### {nick_name} 您好！\r\n\r\n小米帳號ID：{uid}\r\n當前登錄區域：{cloud_server}\r\n集成實例ID：{instance_id}\r\n\r\n請勾選需要重新配置的選項，然後點擊“下一步”。\n\n用於裝置重新上線後仍顯示無法使用的情況。預設關閉，僅啟用後按間隔查詢雲端狀態（10–86400 秒）。儲存設定後會重新載入整合。",
                 "data": {
                     "integration_language": "集成語言",
                     "update_user_info": "更新用戶信息",
@@ -125,7 +125,9 @@
                     "update_trans_rules": "更新實體轉換規則",
                     "update_lan_ctrl_config": "更新局域網控制配置",
                     "network_detect_config": "集成網絡配置",
-                    "cover_dead_zone_width": "窗簾盲區寬度"
+                    "cover_dead_zone_width": "窗簾盲區寬度",
+                    "device_availability_polling": "定期重新整理裝置在線狀態",
+                    "device_availability_poll_interval": "在線狀態重新整理間隔（秒）"
                 }
             },
             "update_user_info": {

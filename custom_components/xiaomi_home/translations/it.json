@@ -125,7 +125,9 @@
                     "update_trans_rules": "Aggiorna le regole di conversione delle entità",
                     "update_lan_ctrl_config": "Aggiorna configurazione del controllo LAN",
                     "network_detect_config": "Configurazione di Rete Integrata",
-                    "cover_dead_zone_width": "Larghezza dell’angolo cieco della tenda"
+                    "cover_dead_zone_width": "Larghezza dell’angolo cieco della tenda",
+                    "device_availability_polling": "Periodically refresh device availability",
+                    "device_availability_poll_interval": "Availability refresh interval (seconds)"
                 }
             },
             "update_user_info": {

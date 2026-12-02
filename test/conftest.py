@@ -38,6 +38,7 @@ def load_py_file():
     # Copy py file to test folder
     file_list = [
         'common.py',
+        'miot_client.py',
         'const.py',
         'miot_cloud.py',
         'miot_error.py',

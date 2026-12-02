@@ -75,6 +75,30 @@ You can manually send Action command message with parameters to the device when 
 
 Method: [Settings > Devices & services > Configured > Xiaomi Home](https://my.home-assistant.io/redirect/integration/?domain=xiaomi_home) > CONFIGURE > Debug mode for action
 
+## Optional device availability refresh
+
+If devices reconnect in Xiaomi Home but remain unavailable in Home Assistant,
+open the integration options and enable **Periodically refresh device
+availability**. It is disabled by default, including for existing entries.
+When disabled, no periodic availability task or fallback requests are created.
+
+The refresh interval is configurable from 10 to 86400 seconds and defaults to
+30 seconds. After successful cloud discovery, the first check runs after one
+interval. Each subsequent interval starts after the previous request finishes.
+Failed refreshes retry after at least 60 seconds, or the configured interval
+when longer. Saving a changed setting reloads the integration.
+
+Discovery, scheduled reconciliation and targeted availability reads share a
+request lock. Discovery and scheduled reconciliation reuse the existing cloud
+refresh timer. Unload cancels the active request before closing the HTTP client.
+
+The fallback queries only devices already imported by this account. It checks
+cloud online/offline status, preserves gateway and LAN availability, and uses
+the existing entity callbacks to refresh properties on recovery. It does not
+continuously poll every entity property. Cloud outages, delayed cloud status,
+and reachable local devices can affect the observed recovery time. Smaller
+intervals increase cloud requests and cache writes.
+
 ## Security
 
 Xiaomi Home Integration and the affiliated cloud interface is provided by Xiaomi officially. You need to use your Xiaomi account to login to get your device list. Xiaomi Home Integration implements OAuth 2.0 login process, which does not keep your account password in the Home Assistant application. However, due to the limitation of the Home Assistant platform, the user information (including device information, certificates, tokens, etc.) of your Xiaomi account will be saved in the Home Assistant configuration file in clear text after successful login. You need to ensure that your Home Assistant configuration file is properly stored. The exposure of your configuration file may result in others logging in with your identity.

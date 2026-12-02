@@ -113,7 +113,7 @@
             },
             "config_options": {
                 "title": "Configuration Options",
-                "description": "### Hello, {nick_name}\r\n\r\nXiaomi ID: {uid}\r\nCurrent Login Region: {cloud_server}\r\nIntegration Instance ID: {instance_id}\r\n\r\nPlease select the options you need to configure, then click NEXT.",
+                "description": "### Hello, {nick_name}\r\n\r\nXiaomi ID: {uid}\r\nCurrent Login Region: {cloud_server}\r\nIntegration Instance ID: {instance_id}\r\n\r\nPlease select the options you need to configure, then click NEXT.\n\nOptional cloud status checks for devices that remain unavailable after reconnecting. Disabled by default. The interval applies only when enabled (10–86400 seconds). Saving changes reloads the integration.",
                 "data": {
                     "integration_language": "Integration Language",
                     "update_user_info": "Update user information",
@@ -125,7 +125,9 @@
                     "update_trans_rules": "Update entity conversion rules",
                     "update_lan_ctrl_config": "Update LAN control configuration",
                     "network_detect_config": "Integrated network configuration",
-                    "cover_dead_zone_width": "Cover dead zone width"
+                    "cover_dead_zone_width": "Cover dead zone width",
+                    "device_availability_polling": "Periodically refresh device availability",
+                    "device_availability_poll_interval": "Availability refresh interval (seconds)"
                 }
             },
             "update_user_info": {
