@@ -123,6 +123,7 @@ class _MIoTSceneRoute:
     generation: int
     scene_ids: Optional[frozenset[str]] = None
     refresh: asyncio.Event = dataclass_field(default_factory=asyncio.Event)
+    valid_until: float = 0
 
 
 class CtrlMode(Enum):
@@ -720,7 +721,8 @@ class MIoTClient:
         if (client and client.mips_state and route
                 and route.client is client and route.scene_ids is not None
                 and route.generation == client.connection_generation
-                and scene.scene_id in route.scene_ids):
+                and scene.scene_id in route.scene_ids
+                and self._main_loop.time() < route.valid_until):
             return client
         return None
 
@@ -745,6 +747,8 @@ class MIoTClient:
         scene_ids: Optional[frozenset[str]]
     ) -> None:
         """Notify observers and affected scene entities of a route change."""
+        route.valid_until = (self._main_loop.time() + REFRESH_SCENES_INTERVAL
+                             if scene_ids is not None else 0)
         if route.scene_ids == scene_ids:
             return
         changed_ids = (route.scene_ids or frozenset()) ^ (
@@ -896,7 +900,8 @@ class MIoTClient:
                             local.exec_action_group_list_async(
                                 scene.scene_id,
                                 expected_generation=route.generation,
-                                raise_on_unqueued=True), timeout)
+                                raise_on_unqueued=True,
+                                queue_deadline=route.valid_until), timeout)
                     except MIoTMipsRequestNotQueuedError:
                         self.__scene_rpc_failed(scene, route, scene_ids)
                         local = None

@@ -1468,13 +1468,13 @@ class MipsLocalClient(_MipsClient):
     async def exec_action_group_list_async(
         self, ag_id: str, timeout_ms: int = 10000,
         expected_generation: Optional[int] = None, *,
-        raise_on_unqueued: bool = False
+        raise_on_unqueued: bool = False, queue_deadline: Optional[float] = None
     ) -> dict:
         result_obj = await self.__request_async(
             topic='proxy/execMijiaActionGroup',
             payload=json.dumps({'id': ag_id}),
             timeout_ms=timeout_ms, expected_generation=expected_generation,
-            raise_on_unqueued=raise_on_unqueued)
+            raise_on_unqueued=raise_on_unqueued, queue_deadline=queue_deadline)
         if (isinstance(result_obj, dict) and 'error' not in result_obj
                 and ('code' not in result_obj or (
                     isinstance(result_obj['code'], int)
@@ -1737,7 +1737,7 @@ class MipsLocalClient(_MipsClient):
     async def __request_async(
         self, topic: str, payload: str, timeout_ms: int = 10000,
         expected_generation: Optional[int] = None, *,
-        raise_on_unqueued: bool = False
+        raise_on_unqueued: bool = False, queue_deadline: Optional[float] = None
     ) -> dict:
         deadline = self.main_loop.time() + timeout_ms/1000
         generation = (self._reply_generation if expected_generation is None
@@ -1746,6 +1746,9 @@ class MipsLocalClient(_MipsClient):
             return self.__request_unqueued(raise_on_unqueued)
         if not self.mips_state:
             return self.__request_unqueued(raise_on_unqueued)
+        # A scene may expire while waiting to queue. Keep its reply budget.
+        ready_deadline = (min(deadline, queue_deadline)
+                          if queue_deadline is not None else deadline)
         if not self._reply_ready.is_set():
             self._internal_loop.call_soon_threadsafe(
                 self._mips_sub_internal, f'{self._did}/#')
@@ -1755,7 +1758,8 @@ class MipsLocalClient(_MipsClient):
                     self._event_disconnect.wait())
                 try:
                     done, _ = await asyncio.wait(
-                        (ready, disconnected), timeout=timeout_ms/1000,
+                        (ready, disconnected),
+                        timeout=max(0, ready_deadline-self.main_loop.time()),
                         return_when=asyncio.FIRST_COMPLETED)
                     if disconnected in done:
                         return self.__request_unqueued(raise_on_unqueued)
@@ -1774,7 +1778,8 @@ class MipsLocalClient(_MipsClient):
                     f'generation={self._reply_generation}')
                 return self.__request_unqueued(raise_on_unqueued)
         if (generation != self._reply_generation
-                or not self._reply_ready.is_set()):
+                or not self._reply_ready.is_set()
+                or self.main_loop.time() >= ready_deadline):
             return self.__request_unqueued(raise_on_unqueued)
         remaining_ms = int((deadline-self.main_loop.time())*1000)
         if remaining_ms <= 0:
