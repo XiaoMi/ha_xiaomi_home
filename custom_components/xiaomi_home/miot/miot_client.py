@@ -694,6 +694,7 @@ class MIoTClient:
     def sub_manual_scene_state(
         self, key: str, handler: Callable[[], None]
     ) -> None:
+        """Register a state observer. Scene entities use their scene key."""
         self._scene_state_subs[key] = handler
 
     def unsub_manual_scene_state(self, key: str) -> None:
@@ -740,15 +741,15 @@ class MIoTClient:
         self, group: str, route: _MIoTSceneRoute,
         scene_ids: Optional[frozenset[str]]
     ) -> None:
-        """Update local eligibility and notify affected scenes in this group."""
+        """Notify observers and affected scene entities of a route change."""
+        if route.scene_ids == scene_ids:
+            return
         changed_ids = (route.scene_ids or frozenset()) ^ (
             scene_ids or frozenset())
         route.scene_ids = scene_ids
-        if not changed_ids:
-            return
         for key, handler in list(self._scene_state_subs.items()):
             scene = self._manual_scenes.get(key)
-            if (scene and scene.scene_id in changed_ids
+            if scene is None or (scene.scene_id in changed_ids
                     and calc_group_id(scene.owner_uid, scene.home_id) == group):
                 handler()
 
