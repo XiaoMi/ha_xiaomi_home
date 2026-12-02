@@ -1606,8 +1606,11 @@ class MipsLocalClient(_MipsClient):
     def _on_mips_subscribe(
         self, client, user_data, mid, reason_codes, props=None
     ) -> None:
-        if client is not self._mqtt or mid != self._reply_sub_mid:
+        if (client is not self._mqtt or self._reply_sub_mid is None
+                or mid != self._reply_sub_mid):
             return
+        # A later subscription may reuse the same packet identifier.
+        self._reply_sub_mid = None
         codes = [getattr(code, 'value', code) for code in reason_codes]
         ready = bool(codes) and all(
             isinstance(code, int) and not isinstance(code, bool)
