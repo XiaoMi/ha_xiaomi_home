@@ -46,27 +46,32 @@ off Xiaomi or its affiliates' products.
 MIoT client instance.
 """
 from copy import deepcopy
+from functools import partial
 from typing import Any, Callable, Optional, final
 import asyncio
+import hashlib
 import json
 import logging
 import time
 import traceback
-from dataclasses import dataclass
+from dataclasses import dataclass, field as dataclass_field
 from enum import Enum, auto
 
+from aiohttp import ClientError
 from homeassistant.core import HomeAssistant
 from homeassistant.components import zeroconf
 
 # pylint: disable=relative-beyond-top-level
-from .common import MIoTMatcher, get_system_info_str, slugify_did
+from .common import (
+    MIoTMatcher, calc_group_id, get_system_info_str, slugify_did)
 from .const import (
     DEFAULT_CTRL_MODE, DEFAULT_INTEGRATION_LANGUAGE, DEFAULT_NICK_NAME, DOMAIN,
     MIHOME_CERT_EXPIRE_MARGIN, NETWORK_REFRESH_INTERVAL,
-    OAUTH2_CLIENT_ID, SUPPORT_CENTRAL_GATEWAY_CTRL,
+    OAUTH2_CLIENT_ID, SEPARATED_SHARED_GROUP_ID, SUPPORT_CENTRAL_GATEWAY_CTRL,
     DEFAULT_COVER_DEAD_ZONE_WIDTH)
 from .miot_cloud import MIoTHttpClient, MIoTOauthClient
-from .miot_error import MIoTClientError, MIoTErrorCode
+from .miot_error import (
+    MIoTClientError, MIoTError, MIoTErrorCode, MIoTMipsRequestNotQueuedError)
 from .miot_mips import (
     MIoTDeviceState, MipsCloudClient, MipsDeviceState,
     MipsLocalClient)
@@ -84,6 +89,11 @@ REFRESH_PROPS_RETRY_DELAY = 3
 REFRESH_CLOUD_DEVICES_DELAY = 6
 REFRESH_CLOUD_DEVICES_RETRY_DELAY = 60
 REFRESH_GATEWAY_DEVICES_DELAY = 3
+REFRESH_SCENES_INTERVAL = 600
+MANUAL_SCENE_ACTIVATION_TIMEOUT = 20
+REFRESH_SCENE_RETRY_DELAYS = (3, 15, 60, 300)
+SCENE_FAILURE_WARNING_DELAY = 120
+SCENE_FAILURE_WARNING_INTERVAL = 1800
 
 @dataclass
 class MIoTClientSub:
@@ -94,6 +104,26 @@ class MIoTClientSub:
 
     def __str__(self) -> str:
         return f'{self.topic}, {id(self.handler)}, {id(self.handler_ctx)}'
+
+
+@dataclass(frozen=True)
+class MIoTManualScene:
+    """Minimal metadata for a manual scene in a selected home."""
+    scene_id: str
+    scene_name: str
+    home_id: str
+    owner_uid: str
+    room_id: Optional[str] = None
+
+
+@dataclass
+class _MIoTSceneRoute:
+    """One connection's scene eligibility; None means not yet confirmed."""
+    client: MipsLocalClient
+    generation: int
+    scene_ids: Optional[frozenset[str]] = None
+    refresh: asyncio.Event = dataclass_field(default_factory=asyncio.Event)
+    valid_until: float = 0
 
 
 class CtrlMode(Enum):
@@ -219,6 +249,20 @@ class MIoTClient:
         self._i18n = None
         self._cert = None
         self._user_config = None
+
+        self._manual_scenes_enabled = entry_data.get(
+            'enable_manual_scenes', False)
+        self._manual_scenes: dict[str, MIoTManualScene] = {}
+        self._scene_metadata_owners: dict[str, str] = {}
+        self._scene_routes: dict[str, _MIoTSceneRoute] = {}
+        self._scene_route_tasks: dict[str, asyncio.Task] = {}
+        self._scene_metadata_task: Optional[asyncio.Task] = None
+        self._scene_metadata_refresh_pending = False
+        self._scene_cache_loaded = False
+        self._scene_metadata_timer: Optional[asyncio.TimerHandle] = None
+        self._scene_exec_tasks: set[asyncio.Task] = set()
+        self._scene_in_flight: set[str] = set()
+        self._scene_state_subs: dict[str, Callable[[], None]] = {}
 
         self._mips_local = {}
         self._mips_cloud = None
@@ -354,7 +398,8 @@ class MIoTClient:
                     mips.on_dev_list_changed = self.__on_gw_device_list_changed
                     mips.sub_mips_state(
                         key=info['group_id'],
-                        handler=self.__on_mips_local_state_changed)
+                        handler=partial(self.__on_mips_local_state_changed,
+                                        source=mips))
                     mips.connect()
             # Lan ctrl
             await self._miot_lan.vote_for_lan_ctrl_async(
@@ -378,6 +423,23 @@ class MIoTClient:
         _LOGGER.info('init_async, %s, %s', self._uid, self._cloud_server)
 
     async def deinit_async(self) -> None:
+        self._manual_scenes_enabled = False
+        self._scene_metadata_refresh_pending = False
+        if self._scene_metadata_timer:
+            self._scene_metadata_timer.cancel()
+            self._scene_metadata_timer = None
+        tasks = list(self._scene_route_tasks.values()) + list(
+            self._scene_exec_tasks)
+        if self._scene_metadata_task:
+            tasks.append(self._scene_metadata_task)
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        self._scene_route_tasks.clear()
+        self._scene_state_subs.clear()
+        self._scene_routes.clear()
+        self._scene_metadata_owners.clear()
         self._network.unsub_network_status(
             key=f'{self._uid}-{self._cloud_server}')
         # Cancel refresh props
@@ -443,6 +505,462 @@ class MIoTClient:
             message=None, notify_key='device_cloud')
 
         _LOGGER.info('deinit_async, %s', self._uid)
+
+    def __scene_identity(self, *parts: str) -> str:
+        return hashlib.sha256(json.dumps(
+            [self._cloud_server, self._uid, *parts],
+            separators=(',', ':')).encode('utf-8')).hexdigest()
+
+    @property
+    def manual_scene_device_id(self) -> str:
+        """Stable identifier for this account's scene device."""
+        return (f'xiaomi_home.scenes.manual_controls.'
+                f'{self._cloud_server}{self._uid}')
+
+    @property
+    def manual_scene_device_ids(self) -> set[str]:
+        """Current and legacy identifiers owned by this account and region."""
+        return {self.manual_scene_device_id,
+                f'xiaomi_home.scenes.manual_controls.'
+                f'{self._cloud_server}_{self._uid}',
+                f'mijia.scenes.manual_controls.{self.__scene_identity()}',
+                f'manual_scenes.{self.__scene_identity()}'}
+
+    @property
+    def manual_scenes(self) -> dict[str, MIoTManualScene]:
+        """Scenes loaded for this entry; names are not part of identity."""
+        return dict(self._manual_scenes)
+
+    def get_manual_scene(self, key: str) -> Optional[MIoTManualScene]:
+        """Return the current immutable metadata for one scene."""
+        return self._manual_scenes.get(key)
+
+    @staticmethod
+    def __scene_id(value: Any) -> str:
+        if type(value) not in (str, int) or not str(value).strip():
+            raise MIoTClientError('scene_unavailable')
+        return str(value)
+
+    def __parse_manual_scenes(
+        self, home_id: str, owner: str, records: list
+    ) -> dict[str, MIoTManualScene]:
+        if not isinstance(records, list):
+            raise MIoTClientError('scene_unavailable')
+        scenes = {}
+        for record in records:
+            if not isinstance(record, dict):
+                raise MIoTClientError('scene_unavailable')
+            scene_id = self.__scene_id(record.get('scene_id'))
+            name = record.get('scene_name')
+            if not isinstance(name, str) or not name.strip():
+                raise MIoTClientError('scene_unavailable')
+            for field, expected in (('home_id', home_id), ('owner_uid', owner)):
+                if (field in record
+                        and self.__scene_id(record[field]) != expected):
+                    raise MIoTClientError('scene_unavailable')
+            room = record.get('room_id')
+            if room is not None:
+                room = self.__scene_id(room)
+            key = self.__scene_identity(owner, home_id, scene_id)
+            scene = MIoTManualScene(scene_id, name, home_id, owner, room)
+            if key in scenes and scenes[key] != scene:
+                raise MIoTClientError('scene_unavailable')
+            scenes[key] = scene
+        return scenes
+
+    async def load_manual_scenes_async(self, cache_only: bool = False) -> None:
+        """Coalesce metadata refreshes without coupling caller cancellation."""
+        if (not self._manual_scenes_enabled
+                or cache_only and self._scene_cache_loaded):
+            return
+        if self._scene_metadata_task is None:
+            self._scene_metadata_task = self._main_loop.create_task(
+                self.__load_manual_scenes_async(cache_only=cache_only))
+        await asyncio.shield(self._scene_metadata_task)
+
+    def __request_scene_metadata_refresh(self) -> None:
+        if self._scene_metadata_timer:
+            self._scene_metadata_timer.cancel()
+            self._scene_metadata_timer = None
+        if (not self._manual_scenes_enabled or not self._scene_cache_loaded
+                or not self._network.network_status):
+            return
+        if self._scene_metadata_task is not None:
+            self._scene_metadata_refresh_pending = True
+            return
+        self._scene_metadata_task = self._main_loop.create_task(
+            self.__load_manual_scenes_async())
+
+    async def __load_manual_scenes_async(
+        self, cache_only: bool = False
+    ) -> None:
+        try:
+            await self.__update_manual_scenes_async(cache_only=cache_only)
+        except (MIoTError, ClientError, OSError, ValueError):
+            _LOGGER.error('manual scene metadata refresh failed')
+        finally:
+            self._scene_metadata_task = None
+            self._scene_cache_loaded = True
+            pending = self._scene_metadata_refresh_pending
+            self._scene_metadata_refresh_pending = False
+            if cache_only or pending:
+                self.__request_scene_metadata_refresh()
+            elif self._manual_scenes_enabled:
+                if self._scene_metadata_timer:
+                    self._scene_metadata_timer.cancel()
+                self._scene_metadata_timer = self._main_loop.call_later(
+                    REFRESH_SCENES_INTERVAL,
+                    self.__request_scene_metadata_refresh)
+
+    async def __update_manual_scenes_async(
+        self, cache_only: bool = False
+    ) -> None:
+        """Refresh complete homes; retain metadata when a home fails."""
+        if not self._manual_scenes_enabled:
+            return
+        cache_name = f'{self._uid}_{self._cloud_server}'
+        try:
+            cached = await self._storage.load_async(
+                domain='miot_scenes', name=cache_name, type_=dict)
+        except (MIoTError, OSError, ValueError):
+            _LOGGER.info('manual scene cache unavailable')
+            cached = None
+        homes = (cached.get('homes') if isinstance(cached, dict)
+                 and isinstance(cached.get('version'), int)
+                 and not isinstance(cached['version'], bool)
+                 and cached['version'] == 1 else None)
+        if not isinstance(homes, dict):
+            homes = None
+        incomplete = False
+        saved = {}
+        updated = {}
+        owners = {}
+        for home_id, home in self._entry_data['home_selected'].items():
+            if home.get('group_id') == SEPARATED_SHARED_GROUP_ID:
+                continue
+            try:
+                home_id = self.__scene_id(home_id)
+                owner = self.__scene_id(home.get('uid'))
+            except MIoTClientError:
+                continue
+            scenes = None
+            if not cache_only and self._network.network_status:
+                try:
+                    records = await asyncio.wait_for(
+                        self._http.get_manual_scenes_async(owner, home_id), 20)
+                    scenes = self.__parse_manual_scenes(
+                        home_id, owner, records)
+                except (
+                    MIoTError, ClientError, TimeoutError, OSError, ValueError
+                ):
+                    _LOGGER.info('manual scene list unavailable for a home')
+            if scenes is None:
+                if self._scene_metadata_owners.get(home_id) == owner:
+                    # Remember successful empty homes too, so an old disk
+                    # snapshot cannot resurrect scenes after a failed save.
+                    scenes = {key: scene for key, scene in
+                              self._manual_scenes.items()
+                              if scene.home_id == home_id
+                              and scene.owner_uid == owner}
+                else:
+                    try:
+                        scenes = self.__parse_manual_scenes(
+                            home_id, owner, (homes or {}).get(home_id))
+                    except MIoTClientError:
+                        incomplete = True
+                        continue
+            updated.update(scenes)
+            owners[home_id] = owner
+            saved[home_id] = [
+                {'scene_id': scene.scene_id, 'scene_name': scene.scene_name,
+                 'home_id': home_id, 'owner_uid': owner,
+                 'room_id': scene.room_id} for scene in scenes.values()]
+            self.__request_scene_route_refresh(home.get('group_id'))
+        self._scene_metadata_owners = owners
+        if updated != self._manual_scenes:
+            self._manual_scenes = updated
+            self.__notify_manual_scene_state()
+        if cache_only or saved == homes:
+            return
+        if incomplete and homes is None:
+            # A missing file and a failed read both yield None. Only start a
+            # partial cache when it cannot replace another home's snapshot.
+            if not saved or await self._main_loop.run_in_executor(
+                    None, self._storage.file_exists, 'miot_scenes',
+                    f'{cache_name}.dict'):
+                return
+        if not await self._storage.save_async(
+                domain='miot_scenes', name=cache_name,
+                data={'version': 1, 'homes': saved}):
+            _LOGGER.error('manual scene cache save failed')
+
+    def sub_manual_scene_state(
+        self, key: str, handler: Callable[[], None]
+    ) -> None:
+        """Register a state observer. Scene entities use their scene key."""
+        self._scene_state_subs[key] = handler
+
+    def unsub_manual_scene_state(self, key: str) -> None:
+        self._scene_state_subs.pop(key, None)
+
+    def __notify_manual_scene_state(self) -> None:
+        for key, handler in list(self._scene_state_subs.items()):
+            self.__notify_scene_observer(key, handler)
+
+    def __notify_scene_observer(
+        self, key: str, handler: Callable[[], None]
+    ) -> None:
+        if self._scene_state_subs.get(key) is not handler:
+            return
+        try:
+            handler()
+        except Exception as err:  # pylint: disable=broad-exception-caught
+            _LOGGER.error('Manual scene state observer failed (%s)',
+                          type(err).__name__)
+
+    def __manual_scene_local_client(
+        self, scene: MIoTManualScene
+    ) -> Optional[MipsLocalClient]:
+        if self._ctrl_mode != CtrlMode.AUTO:
+            return None
+        home = self._entry_data['home_selected'].get(scene.home_id, {})
+        group = calc_group_id(scene.owner_uid, scene.home_id)
+        if home.get('group_id') != group or home.get('uid') != scene.owner_uid:
+            return None
+        client = self._mips_local.get(group)
+        route = self._scene_routes.get(group)
+        if (client and client.mips_state and route
+                and route.client is client and route.scene_ids is not None
+                and route.generation == client.connection_generation
+                and scene.scene_id in route.scene_ids
+                and self._main_loop.time() < route.valid_until):
+            return client
+        return None
+
+    def manual_scene_route(self, key: str) -> Optional[str]:
+        """Return the next execution channel using only current memory."""
+        scene = self._manual_scenes.get(key)
+        if not self._manual_scenes_enabled or scene is None:
+            return None
+        home = self._entry_data['home_selected'].get(scene.home_id, {})
+        if (home.get('uid') != scene.owner_uid
+                or home.get('group_id') == SEPARATED_SHARED_GROUP_ID):
+            return None
+        if self.__manual_scene_local_client(scene):
+            return 'local'
+        return 'cloud' if self._network.network_status else None
+
+    def manual_scene_available(self, key: str) -> bool:
+        return self.manual_scene_route(key) is not None
+
+    def __update_scene_route_ids(
+        self, group: str, route: _MIoTSceneRoute,
+        scene_ids: Optional[frozenset[str]]
+    ) -> None:
+        """Notify observers and affected scene entities of a route change."""
+        route.valid_until = (self._main_loop.time() + REFRESH_SCENES_INTERVAL
+                             if scene_ids is not None else 0)
+        if route.scene_ids == scene_ids:
+            return
+        changed_ids = (route.scene_ids or frozenset()) ^ (
+            scene_ids or frozenset())
+        route.scene_ids = scene_ids
+        for key, handler in list(self._scene_state_subs.items()):
+            scene = self._manual_scenes.get(key)
+            if scene is None or (scene.scene_id in changed_ids
+                    and calc_group_id(scene.owner_uid, scene.home_id) == group):
+                self.__notify_scene_observer(key, handler)
+
+    def __invalidate_scene_route(self, group: str) -> Optional[asyncio.Task]:
+        if route := self._scene_routes.pop(group, None):
+            self.__update_scene_route_ids(group, route, None)
+        task = self._scene_route_tasks.get(group)
+        if task and not task.cancelling():
+            task.cancel()
+        return task
+
+    async def __refresh_scene_route_async(
+        self, group: str, route: _MIoTSceneRoute
+    ) -> None:
+        attempt = 0
+        failed_since = None
+        warned_at = None
+        while (self._manual_scenes_enabled and self._ctrl_mode == CtrlMode.AUTO
+               and self._scene_routes.get(group) is route
+               and self._mips_local.get(group) is route.client
+               and route.client.mips_state
+               and any(home.get('group_id') == group for home in
+                       self._entry_data['home_selected'].values())):
+            try:
+                ids = await asyncio.wait_for(
+                    route.client.get_action_group_list_async(), 12)
+                if (not isinstance(ids, list) or any(
+                        not isinstance(item, str) or not item.strip()
+                        for item in ids)):
+                    raise MIoTClientError('scene_unavailable')
+            except (MIoTError, ClientError, TimeoutError, OSError, ValueError):
+                ids = None
+            if (self._scene_routes.get(group) is not route
+                    or self._mips_local.get(group) is not route.client
+                    or not route.client.mips_state
+                    or route.generation != route.client.connection_generation):
+                return
+            self.__update_scene_route_ids(
+                group, route, frozenset(ids) if ids is not None
+                and not route.refresh.is_set() else None)
+            if ids is None:
+                now = self._main_loop.time()
+                if failed_since is None:
+                    failed_since = now
+                _LOGGER.debug('manual scene list refresh failed, attempt=%d',
+                              attempt+1)
+                if (now-failed_since >= SCENE_FAILURE_WARNING_DELAY
+                        and (warned_at is None or now-warned_at
+                             >= SCENE_FAILURE_WARNING_INTERVAL)):
+                    _LOGGER.warning('manual scene hub discovery remains '
+                                    'unavailable; retrying in the background')
+                    warned_at = now
+                delay = REFRESH_SCENE_RETRY_DELAYS[min(
+                    attempt, len(REFRESH_SCENE_RETRY_DELAYS)-1)]
+                attempt += 1
+            else:
+                if warned_at is not None:
+                    _LOGGER.info('manual scene hub discovery recovered')
+                failed_since = warned_at = None
+                attempt = 0
+                delay = REFRESH_SCENES_INTERVAL
+            try:
+                await asyncio.wait_for(route.refresh.wait(), delay)
+                route.refresh.clear()
+                await asyncio.sleep(REFRESH_SCENE_RETRY_DELAYS[0])
+            except TimeoutError:
+                pass
+            # Eligibility expires before querying; failures cannot keep an
+            # indefinitely stale positive or negative list alive.
+            self.__update_scene_route_ids(group, route, None)
+
+    def __request_scene_route_refresh(self, group: Optional[str]) -> None:
+        if (not self._manual_scenes_enabled or self._ctrl_mode != CtrlMode.AUTO
+                or group is None
+                or not any(home.get('group_id') == group for home in
+                           self._entry_data['home_selected'].values())):
+            return
+        task = self._scene_route_tasks.get(group)
+        if task and not task.done():
+            return
+        client = self._mips_local.get(group)
+        if client is None or not client.mips_state:
+            return
+        if previous_route := self._scene_routes.get(group):
+            self.__update_scene_route_ids(group, previous_route, None)
+        route = _MIoTSceneRoute(
+            client=client, generation=client.connection_generation)
+        self._scene_routes[group] = route
+        task = self._main_loop.create_task(
+            self.__refresh_scene_route_async(group, route))
+        self._scene_route_tasks[group] = task
+
+        def done(completed: asyncio.Task) -> None:
+            if self._scene_route_tasks.get(group) is completed:
+                self._scene_route_tasks.pop(group, None)
+                if (self._scene_routes.get(group) is route
+                        and client.connection_generation != route.generation):
+                    self.__request_scene_route_refresh(group)
+
+        task.add_done_callback(done)
+
+    def __scene_rpc_failed(
+        self, scene: MIoTManualScene, failed_route: Optional[_MIoTSceneRoute],
+        failed_ids: Optional[frozenset[str]] = None
+    ) -> None:
+        group = calc_group_id(scene.owner_uid, scene.home_id)
+        route = self._scene_routes.get(group)
+        # A newer list on this connection can outlive the failed activation.
+        if (route is not None and route is failed_route
+                and (failed_ids is None or route.scene_ids is failed_ids)):
+            self.__update_scene_route_ids(group, route, None)
+            # Wake the single read task after its cooldown, never replay exec.
+            route.refresh.set()
+            self.__request_scene_route_refresh(group)
+
+    async def run_manual_scene_async(self, key: str) -> None:
+        """Execute on exactly one channel; never replay an ambiguous request."""
+        scene = self._manual_scenes.get(key)
+        channel = self.manual_scene_route(key)
+        if channel is None:
+            raise MIoTClientError('scene_unavailable')
+        if key in self._scene_in_flight:
+            raise MIoTClientError('scene_busy')
+        self._scene_in_flight.add(key)
+        task = asyncio.current_task()
+        self._scene_exec_tasks.add(task)
+        deadline = self._main_loop.time() + MANUAL_SCENE_ACTIVATION_TIMEOUT
+        try:
+            local = (self.__manual_scene_local_client(scene)
+                     if channel == 'local' else None)
+            route = self._scene_routes.get(
+                calc_group_id(scene.owner_uid, scene.home_id))
+            scene_ids = route.scene_ids if route else None
+            try:
+                if local:
+                    # Renewing a list cannot extend an in-flight activation.
+                    valid_until = route.valid_until
+
+                    def get_queue_deadline() -> float:
+                        current = self._manual_scenes.get(key)
+                        if (self._manual_scenes_enabled and current
+                                and self.__manual_scene_local_client(
+                                    current) is local):
+                            return valid_until
+                        return 0
+
+                    timeout = min(12, deadline - self._main_loop.time())
+                    if timeout <= 0:
+                        raise MIoTClientError('scene_unavailable')
+                    try:
+                        result = await asyncio.wait_for(
+                            local.exec_action_group_list_async(
+                                scene.scene_id,
+                                expected_generation=route.generation,
+                                raise_on_unqueued=True,
+                                get_queue_deadline=get_queue_deadline), timeout)
+                    except MIoTMipsRequestNotQueuedError:
+                        if (self._manual_scenes_enabled
+                                and key in self._manual_scenes):
+                            self.__scene_rpc_failed(scene, route, scene_ids)
+                        local = None
+                        if self.manual_scene_route(key) != 'cloud':
+                            raise MIoTClientError('scene_unavailable') from None
+                        scene = self._manual_scenes[key]
+                    else:
+                        code = (result.get('code')
+                                if isinstance(result, dict) else None)
+                        valid_code = (isinstance(code, int)
+                                      and not isinstance(code, bool))
+                        if valid_code and code in (0, 1):
+                            return
+                        if not valid_code or code in (
+                                MIoTErrorCode.CODE_TIMEOUT.value,
+                                MIoTErrorCode.CODE_MIPS_INVALID_RESULT.value):
+                            self.__scene_rpc_failed(scene, route, scene_ids)
+                        raise MIoTClientError('scene_result_unknown')
+                timeout = deadline - self._main_loop.time()
+                if timeout <= 0 or not self._network.network_status:
+                    raise MIoTClientError('scene_unavailable')
+                if not await asyncio.wait_for(
+                        self._http.run_manual_scene_async(
+                            scene.owner_uid, scene.home_id, scene.scene_id,
+                            scene.room_id), timeout):
+                    raise MIoTClientError('scene_failed')
+            except MIoTClientError:
+                raise
+            except (MIoTError, ClientError, TimeoutError, OSError, ValueError):
+                if local:
+                    self.__scene_rpc_failed(scene, route, scene_ids)
+                raise MIoTClientError('scene_result_unknown') from None
+        finally:
+            self._scene_in_flight.discard(key)
+            self._scene_exec_tasks.discard(task)
 
     @property
     def main_loop(self) -> asyncio.AbstractEventLoop:
@@ -1032,10 +1550,12 @@ class MIoTClient:
 
     @final
     async def __on_network_status_changed(self, status: bool) -> None:
+        self.__notify_manual_scene_state()
         _LOGGER.info('network status changed, %s', status)
         if status:
             # Check auth_info
             if await self.refresh_oauth_info_async():
+                self.__request_scene_metadata_refresh()
                 # Connect to mips cloud
                 self._mips_cloud.connect()
                 # Update device list
@@ -1069,6 +1589,9 @@ class MIoTClient:
                 and mips.port == data['port']
             ):
                 return
+            # Consecutive discovery updates must replace the current client
+            # before another callback can observe it.
+            self.__invalidate_scene_route(group_id)
             mips.disconnect()
             self._mips_local.pop(group_id, None)
         home_name: str = ''
@@ -1089,7 +1612,8 @@ class MIoTClient:
         mips.enable_logger(logger=_LOGGER)
         mips.on_dev_list_changed = self.__on_gw_device_list_changed
         mips.sub_mips_state(
-            key=group_id, handler=self.__on_mips_local_state_changed)
+            key=group_id, handler=partial(
+                self.__on_mips_local_state_changed, source=mips))
         mips.connect()
 
     @final
@@ -1132,18 +1656,29 @@ class MIoTClient:
 
     @final
     async def __on_mips_local_state_changed(
-        self, group_id: str, state: bool
+        self, group_id: str, state: bool,
+        source: Optional[MipsLocalClient] = None
     ) -> None:
         _LOGGER.info('local mips state changed, %s, %s', group_id, state)
         mips = self._mips_local.get(group_id, None)
+        if source is not None and (source is not mips
+                                   or source.mips_state != state):
+            return
         if not mips:
             _LOGGER.info(
                 'local mips state changed, mips not exist, %s', group_id)
             # The connection to the central hub gateway is definitely broken.
             self.__show_central_state_changed_notify(False)
             return
+        task = self.__invalidate_scene_route(group_id)
+        if task:
+            await asyncio.gather(task, return_exceptions=True)
+        if (self._mips_local.get(group_id) is not mips
+                or mips.mips_state != state):
+            return
         if state:
             # Connected
+            self.__request_scene_route_refresh(group_id)
             self.__request_refresh_gw_devices_by_group_id(group_id=group_id)
         else:
             # Disconnect
@@ -1625,6 +2160,7 @@ class MIoTClient:
             gw_list=gw_list, group_id=group_id, filter_dids=[
                 did for did, info in self._device_list_gateway.items()
                 if info.get('group_id', None) == group_id])
+        self.__request_scene_route_refresh(group_id)
         self.__request_show_devices_changed_notify()
 
     @final
