@@ -1742,7 +1742,12 @@ class MIoTClient:
             return True
         _LOGGER.info(
             'refresh props failed, gw, %s', list(request_list.keys()))
-        # Add failed request back to the list
+        # Add failed request back to the list. Strip the 'fut' coroutine
+        # field first, otherwise the next cloud refresh will try to
+        # JSON-serialize it and fail with "Object of type coroutine is
+        # not JSON serializable".
+        for param in request_list.values():
+            param.pop('fut', None)
         self._refresh_props_list.update(request_list)
         return False
 
@@ -1785,7 +1790,12 @@ class MIoTClient:
             return True
         _LOGGER.info(
             'refresh props failed, lan, %s', list(request_list.keys()))
-        # Add failed request back to the list
+        # Add failed request back to the list. Strip the 'fut' coroutine
+        # field first, otherwise the next cloud refresh will try to
+        # JSON-serialize it and fail with "Object of type coroutine is
+        # not JSON serializable".
+        for param in request_list.values():
+            param.pop('fut', None)
         self._refresh_props_list.update(request_list)
         return False
 
