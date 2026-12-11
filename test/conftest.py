@@ -39,7 +39,9 @@ def load_py_file():
     file_list = [
         'common.py',
         'const.py',
+        'miot_client.py',
         'miot_cloud.py',
+        'miot_device.py',
         'miot_error.py',
         'miot_i18n.py',
         'miot_lan.py',
