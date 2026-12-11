@@ -1007,7 +1007,6 @@ class MIoTServiceEntity(Entity):
         # Set entity attr
         self._attr_should_poll = False
         self._attr_has_entity_name = True
-        self._attr_available = miot_device.online
 
         self._event_occurred_handler = None
         self._prop_changed_subs = {}
@@ -1041,6 +1040,10 @@ class MIoTServiceEntity(Entity):
         self._prop_changed_subs.pop(prop, None)
 
     @property
+    def available(self) -> bool:
+        return self.miot_device.online
+
+    @property
     def device_info(self) -> Optional[DeviceInfo]:
         return self.miot_device.device_info
 
@@ -1066,7 +1069,7 @@ class MIoTServiceEntity(Entity):
                 siid=event.service.iid, eiid=event.iid)
 
         # Refresh value
-        if self._attr_available:
+        if self.available:
             self.__refresh_props_value()
 
     async def async_will_remove_from_hass(self) -> None:
@@ -1242,11 +1245,7 @@ class MIoTServiceEntity(Entity):
     def __on_device_state_changed(
         self, key: str, state: MIoTDeviceState
     ) -> None:
-        state_new = state == MIoTDeviceState.ONLINE
-        if state_new == self._attr_available:
-            return
-        self._attr_available = state_new
-        if not self._attr_available:
+        if not self.available:
             self.async_write_ha_state()
             return
         self.__refresh_props_value()
@@ -1313,12 +1312,15 @@ class MIoTPropertyEntity(Entity):
         self._attr_name = (
             f'{"* "if self.spec.proprietary else " "}'
             f'{self.service.description_trans} {spec.description_trans}')
-        self._attr_available = miot_device.online
 
         _LOGGER.info(
             'new miot property entity, %s, %s, %s, %s, %s',
             self.miot_device.name, self._attr_name, spec.platform,
             spec.device_class, self.entity_id)
+
+    @property
+    def available(self) -> bool:
+        return self.miot_device.online
 
     @property
     def device_info(self) -> Optional[DeviceInfo]:
@@ -1334,7 +1336,7 @@ class MIoTPropertyEntity(Entity):
             handler=self.__on_value_changed,
             siid=self.service.iid, piid=self.spec.iid)
         # Refresh value
-        if self._attr_available:
+        if self.available:
             self.__request_refresh_prop()
 
     async def async_will_remove_from_hass(self) -> None:
@@ -1401,8 +1403,7 @@ class MIoTPropertyEntity(Entity):
     def __on_device_state_changed(
         self, key: str, state: MIoTDeviceState
     ) -> None:
-        self._attr_available = state == MIoTDeviceState.ONLINE
-        if not self._attr_available:
+        if not self.available:
             self.async_write_ha_state()
             return
         # Refresh value
@@ -1459,7 +1460,6 @@ class MIoTEventEntity(Entity):
         self._attr_name = (
             f'{"* "if self.spec.proprietary else " "}'
             f'{self.service.description_trans} {spec.description_trans}')
-        self._attr_available = miot_device.online
         self._attr_event_types = [spec.description_trans]
 
         self._arguments_map = {}
@@ -1472,6 +1472,10 @@ class MIoTEventEntity(Entity):
             'new miot event entity, %s, %s, %s, %s, %s',
             self.miot_device.name, self._attr_name, spec.platform,
             spec.device_class, self.entity_id)
+
+    @property
+    def available(self) -> bool:
+        return self.miot_device.online
 
     @property
     def device_info(self) -> Optional[DeviceInfo]:
@@ -1531,10 +1535,6 @@ class MIoTEventEntity(Entity):
     def __on_device_state_changed(
         self, key: str, state: MIoTDeviceState
     ) -> None:
-        state_new = state == MIoTDeviceState.ONLINE
-        if state_new == self._attr_available:
-            return
-        self._attr_available = state_new
         self.async_write_ha_state()
 
 
@@ -1574,12 +1574,15 @@ class MIoTActionEntity(Entity):
         self._attr_name = (
             f'{"* "if self.spec.proprietary else " "}'
             f'{self.service.description_trans} {spec.description_trans}')
-        self._attr_available = miot_device.online
 
         _LOGGER.debug(
             'new miot action entity, %s, %s, %s, %s, %s',
             self.miot_device.name, self._attr_name, spec.platform,
             spec.device_class, self.entity_id)
+
+    @property
+    def available(self) -> bool:
+        return self.miot_device.online
 
     @property
     def device_info(self) -> Optional[DeviceInfo]:
@@ -1610,8 +1613,4 @@ class MIoTActionEntity(Entity):
     def __on_device_state_changed(
         self, key: str, state: MIoTDeviceState
     ) -> None:
-        state_new = state == MIoTDeviceState.ONLINE
-        if state_new == self._attr_available:
-            return
-        self._attr_available = state_new
         self.async_write_ha_state()

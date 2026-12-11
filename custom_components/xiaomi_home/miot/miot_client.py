@@ -66,7 +66,7 @@ from .const import (
     OAUTH2_CLIENT_ID, SUPPORT_CENTRAL_GATEWAY_CTRL,
     DEFAULT_COVER_DEAD_ZONE_WIDTH)
 from .miot_cloud import MIoTHttpClient, MIoTOauthClient
-from .miot_error import MIoTClientError, MIoTErrorCode
+from .miot_error import MIoTClientError, MIoTErrorCode, MIoTOauthError
 from .miot_mips import (
     MIoTDeviceState, MipsCloudClient, MipsDeviceState,
     MipsLocalClient)
@@ -84,6 +84,9 @@ REFRESH_PROPS_RETRY_DELAY = 3
 REFRESH_CLOUD_DEVICES_DELAY = 6
 REFRESH_CLOUD_DEVICES_RETRY_DELAY = 60
 REFRESH_GATEWAY_DEVICES_DELAY = 3
+REFRESH_OAUTH_RETRY_DELAY = 60
+OFFLINE_RECONCILE_DELAYS = (15, 60, 600)
+PARENT_ONLINE_RECONCILE_DELAY = 5
 
 @dataclass
 class MIoTClientSub:
@@ -165,6 +168,9 @@ class MIoTClient:
     _refresh_token_timer: Optional[asyncio.TimerHandle]
     _refresh_cert_timer: Optional[asyncio.TimerHandle]
     _refresh_cloud_devices_timer: Optional[asyncio.TimerHandle]
+    _reconcile_offline_timer: Optional[asyncio.TimerHandle]
+    _reconcile_offline_task: Optional[asyncio.Task]
+    _reconcile_offline_step: int
     # Refresh prop
     _refresh_props_list: dict[str, dict]
     _refresh_props_timer: Optional[asyncio.TimerHandle]
@@ -237,6 +243,9 @@ class MIoTClient:
         self._refresh_token_timer = None
         self._refresh_cert_timer = None
         self._refresh_cloud_devices_timer = None
+        self._reconcile_offline_timer = None
+        self._reconcile_offline_task = None
+        self._reconcile_offline_step = 0
 
         # Refresh prop
         self._refresh_props_list = {}
@@ -394,6 +403,12 @@ class MIoTClient:
         if self._refresh_cloud_devices_timer:
             self._refresh_cloud_devices_timer.cancel()
             self._refresh_cloud_devices_timer = None
+        # Cancel offline device reconcile
+        self.__cancel_offline_reconcile_timer()
+        if self._reconcile_offline_task:
+            self._reconcile_offline_task.cancel()
+            self._reconcile_offline_task = None
+        self._reconcile_offline_step = 0
         if self._ctrl_mode == CtrlMode.AUTO:
             # Central hub gateway mips
             if self._cloud_server in SUPPORT_CENTRAL_GATEWAY_CTRL:
@@ -581,6 +596,12 @@ class MIoTClient:
                     raise MIoTClientError('invalid expires time')
             self.__show_client_error_notify(None, 'oauth_info')
             self.__request_refresh_auth_info(refresh_time)
+            if (
+                self._network.network_status
+                and self._mips_cloud
+                and not self._mips_cloud.mips_state
+            ):
+                self._mips_cloud.connect()
 
             _LOGGER.debug(
                 'refresh oauth info (%s, %s) after %ds',
@@ -594,6 +615,15 @@ class MIoTClient:
             _LOGGER.error(
                 'refresh oauth info error (%s, %s), %s, %s',
                 self._uid, self._cloud_server, err, traceback.format_exc())
+            # Retry transient refresh failures (e.g. network jitter right after
+            # router reconnect); do not retry explicit OAuth 401 failures.
+            if (
+                self._network.network_status
+                and not (
+                    isinstance(err, MIoTOauthError)
+                    and err.code == MIoTErrorCode.CODE_OAUTH_UNAUTHORIZED)
+            ):
+                self.__request_refresh_auth_info(REFRESH_OAUTH_RETRY_DELAY)
         return False
 
     async def refresh_user_cert_async(self) -> bool:
@@ -705,7 +735,7 @@ class MIoTClient:
                     # Device remove or offline
                     _LOGGER.error('device may be removed or offline, %s', did)
                     self._main_loop.create_task(
-                        await self.__refresh_cloud_device_with_dids_async(
+                        self.__refresh_cloud_device_with_dids_async(
                             dids=[did]))
                 raise MIoTClientError(
                     self.__get_exec_error_with_rc(rc=rc))
@@ -826,7 +856,7 @@ class MIoTClient:
                     # Device remove or offline
                     _LOGGER.error('device removed or offline, %s', did)
                     self._main_loop.create_task(
-                        await self.__refresh_cloud_device_with_dids_async(
+                        self.__refresh_cloud_device_with_dids_async(
                             dids=[did]))
                 raise MIoTClientError(
                     self.__get_exec_error_with_rc(rc=rc))
@@ -1031,6 +1061,166 @@ class MIoTClient:
             'device sub changed, %s, from %s to %s', did, from_old, from_new)
 
     @final
+    def __apply_device_state(self, did: str) -> bool:
+        """Update subscription and aggregated online state for a cached device.
+
+        Returns True when the device transitioned from offline to online.
+        """
+        if did not in self._device_list_cache:
+            return False
+        self.__update_device_msg_sub(did=did)
+        info = self._device_list_cache[did]
+        state_old: Optional[bool] = info.get('online', None)
+        state_new: Optional[bool] = self.__check_device_state(
+            self._device_list_cloud.get(did, {}).get('online', None),
+            self._device_list_gateway.get(did, {}).get('online', False),
+            self._device_list_lan.get(did, {}).get('online', False))
+        if state_old == state_new:
+            return False
+        info['online'] = state_new
+        sub = self._sub_device_state.get(did, None)
+        if sub and sub.handler:
+            sub.handler(
+                did, MIoTDeviceState.ONLINE if state_new
+                else MIoTDeviceState.OFFLINE, sub.handler_ctx)
+        return (not state_old) and bool(state_new)
+
+    @final
+    def __has_offline_children(self, parent_dids: set[str]) -> bool:
+        if not parent_dids:
+            return False
+        return any(
+            info.get('online') is False
+            and info.get('parent_id') in parent_dids
+            for info in self._device_list_cache.values())
+
+    @final
+    def __has_active_channel(self) -> bool:
+        if self._network.network_status and self._mips_cloud.mips_state:
+            return True
+        if self._ctrl_mode == CtrlMode.AUTO:
+            return any(
+                mips.mips_state for mips in self._mips_local.values())
+        return False
+
+    @final
+    def __get_offline_dids(self) -> list[str]:
+        return [
+            did for did, info in self._device_list_cache.items()
+            if info.get('online') is False]
+
+    @final
+    def __cancel_offline_reconcile_timer(self) -> None:
+        if self._reconcile_offline_timer:
+            self._reconcile_offline_timer.cancel()
+            self._reconcile_offline_timer = None
+
+    @final
+    def __schedule_offline_reconcile(
+        self, delay: Optional[float] = None, reset: bool = False
+    ) -> None:
+        if reset:
+            self._reconcile_offline_step = 0
+        if not self.__has_active_channel() or not self.__get_offline_dids():
+            self.__cancel_offline_reconcile_timer()
+            self._reconcile_offline_step = 0
+            return
+        if delay is None:
+            if self._reconcile_offline_timer:
+                return
+            delay = OFFLINE_RECONCILE_DELAYS[self._reconcile_offline_step]
+            self._reconcile_offline_step = min(
+                self._reconcile_offline_step + 1,
+                len(OFFLINE_RECONCILE_DELAYS) - 1)
+        else:
+            # Preempt any slower timer when an urgent check is requested
+            # (e.g. a parent gateway just came online).
+            self.__cancel_offline_reconcile_timer()
+        self._reconcile_offline_timer = self._main_loop.call_later(
+            delay, self.__start_offline_reconcile_task)
+
+    @final
+    def __on_devices_state_updated(
+        self, became_online_dids: Optional[set[str]] = None
+    ) -> None:
+        if became_online_dids and self.__has_offline_children(
+            became_online_dids
+        ):
+            self.__schedule_offline_reconcile(
+                delay=PARENT_ONLINE_RECONCILE_DELAY, reset=True)
+            return
+        self.__schedule_offline_reconcile()
+
+    @final
+    def __start_offline_reconcile_task(self) -> None:
+        self._reconcile_offline_timer = None
+        if (
+            self._reconcile_offline_task
+            and not self._reconcile_offline_task.done()
+        ):
+            return
+        self._reconcile_offline_task = self._main_loop.create_task(
+            self.__reconcile_offline_devices_async())
+
+    @final
+    async def __reconcile_offline_devices_async(self) -> None:
+        try:
+            offline_dids = self.__get_offline_dids()
+            if not offline_dids or not self.__has_active_channel():
+                self._reconcile_offline_step = 0
+                return
+            _LOGGER.debug(
+                'reconcile offline devices, %s, %s, %s',
+                self._uid, self._cloud_server, offline_dids)
+            if self._network.network_status and self._mips_cloud.mips_state:
+                cloud_dids = [
+                    did for did in offline_dids
+                    if self._device_list_cloud.get(did, {}).get('online')
+                    is False]
+                if cloud_dids:
+                    await self.__refresh_cloud_device_with_dids_async(
+                        dids=cloud_dids)
+            if self._ctrl_mode == CtrlMode.AUTO and self._mips_local:
+                gw_dids_by_group: dict[str, list[str]] = {}
+                for did in offline_dids:
+                    if self._device_list_cache.get(did, {}).get('online') \
+                            is not False:
+                        continue
+                    group_id = self._device_list_gateway.get(
+                        did, {}).get('group_id')
+                    if (
+                        group_id in self._mips_local
+                        and self._mips_local[group_id].mips_state
+                    ):
+                        gw_dids_by_group.setdefault(group_id, []).append(did)
+                for group_id, dids in gw_dids_by_group.items():
+                    mips = self._mips_local.get(group_id)
+                    if not mips or not mips.mips_state:
+                        continue
+                    payload = {
+                        'filter': {'did': dids},
+                        'info': [
+                            'name', 'model', 'urn',
+                            'online', 'specV2Access', 'pushAvailable'
+                        ]
+                    }
+                    try:
+                        gw_list = await mips.get_dev_list_async(
+                            payload=json.dumps(payload))
+                        if gw_list is not None:
+                            await self.__update_devices_from_gw_async(
+                                gw_list=gw_list, group_id=group_id,
+                                filter_dids=dids)
+                    except Exception as err:  # pylint: disable=broad-exception-caught
+                        _LOGGER.error(
+                            'reconcile gw offline devices failed, %s, %s',
+                            group_id, err)
+            self.__request_show_devices_changed_notify()
+        finally:
+            self._reconcile_offline_task = None
+            self.__schedule_offline_reconcile()
+
+    @final
     async def __on_network_status_changed(self, status: bool) -> None:
         _LOGGER.info('network status changed, %s', status)
         if status:
@@ -1049,6 +1239,7 @@ class MIoTClient:
                 self._refresh_cloud_devices_timer = None
             # Disconnect cloud mips
             self._mips_cloud.disconnect()
+            self.__schedule_offline_reconcile()
 
     @final
     async def __on_mips_service_state_change(
@@ -1098,12 +1289,13 @@ class MIoTClient:
     ) -> None:
         _LOGGER.info('cloud mips state changed, %s, %s', key, state)
         if state:
-            # Connect
-            self.__request_refresh_cloud_devices(immediately=True)
-            # Sub cloud device state
+            # Sub cloud device state before fetching the snapshot to narrow the
+            # race window where a state push arrives before subscription.
             for did in list(self._device_list_cache.keys()):
                 self._mips_cloud.sub_device_state(
                     did=did, handler=self.__on_cloud_device_state_changed)
+            self.__request_refresh_cloud_devices(immediately=True)
+            self.__schedule_offline_reconcile(reset=True)
         else:
             # Disconnect
             for did, info in self._device_list_cloud.items():
@@ -1112,22 +1304,8 @@ class MIoTClient:
                     # Cloud state is None or False, no need to update
                     continue
                 info['online'] = False
-                if did not in self._device_list_cache:
-                    continue
-                self.__update_device_msg_sub(did=did)
-                state_old: Optional[bool] = self._device_list_cache[did].get(
-                    'online', None)
-                state_new: Optional[bool] = self.__check_device_state(
-                    False,
-                    self._device_list_gateway.get(
-                        did, {}).get('online', False),
-                    self._device_list_lan.get(did, {}).get('online', False))
-                if state_old == state_new:
-                    continue
-                self._device_list_cache[did]['online'] = state_new
-                sub = self._sub_device_state.get(did, None)
-                if sub and sub.handler:
-                    sub.handler(did, MIoTDeviceState.OFFLINE, sub.handler_ctx)
+                self.__apply_device_state(did=did)
+            self.__schedule_offline_reconcile()
             self.__request_show_devices_changed_notify()
 
     @final
@@ -1145,6 +1323,7 @@ class MIoTClient:
         if state:
             # Connected
             self.__request_refresh_gw_devices_by_group_id(group_id=group_id)
+            self.__schedule_offline_reconcile(reset=True)
         else:
             # Disconnect
             for did, info in self._device_list_gateway.items():
@@ -1157,22 +1336,8 @@ class MIoTClient:
                 # Update local device info
                 info['online'] = False
                 info['push_available'] = False
-                if did not in self._device_list_cache:
-                    # Device not exist
-                    continue
-                self.__update_device_msg_sub(did=did)
-                state_old: Optional[bool] = self._device_list_cache.get(
-                    did, {}).get('online', None)
-                state_new: Optional[bool] = self.__check_device_state(
-                    self._device_list_cloud.get(did, {}).get('online', None),
-                    False,
-                    self._device_list_lan.get(did, {}).get('online', False))
-                if state_old == state_new:
-                    continue
-                self._device_list_cache[did]['online'] = state_new
-                sub = self._sub_device_state.get(did, None)
-                if sub and sub.handler:
-                    sub.handler(did, MIoTDeviceState.OFFLINE, sub.handler_ctx)
+                self.__apply_device_state(did=did)
+            self.__schedule_offline_reconcile()
             self.__request_show_devices_changed_notify()
         self.__show_central_state_changed_notify(state)
 
@@ -1207,21 +1372,9 @@ class MIoTClient:
                 # Update local device info
                 info['online'] = False
                 info['push_available'] = False
-                self.__update_device_msg_sub(did=did)
-                state_old: Optional[bool] = self._device_list_cache.get(
-                    did, {}).get('online', None)
-                state_new: Optional[bool] = self.__check_device_state(
-                    self._device_list_cloud.get(did, {}).get('online', None),
-                    self._device_list_gateway.get(
-                        did, {}).get('online', False),
-                    False)
-                if state_old == state_new:
-                    continue
-                self._device_list_cache[did]['online'] = state_new
-                sub = self._sub_device_state.get(did, None)
-                if sub and sub.handler:
-                    sub.handler(did, MIoTDeviceState.OFFLINE, sub.handler_ctx)
+                self.__apply_device_state(did=did)
             self._device_list_lan = {}
+            self.__schedule_offline_reconcile()
             self.__request_show_devices_changed_notify()
 
     @final
@@ -1238,22 +1391,12 @@ class MIoTClient:
         cloud_device['online'] = cloud_state_new
         if did not in self._device_list_cache:
             return
-        self.__update_device_msg_sub(did=did)
-        state_old: Optional[bool] = self._device_list_cache[did].get(
-            'online', None)
-        state_new: Optional[bool] = self.__check_device_state(
-            cloud_state_new,
-            self._device_list_gateway.get(did, {}).get('online', False),
-            self._device_list_lan.get(did, {}).get('online', False))
-        if state_old == state_new:
-            return
-        self._device_list_cache[did]['online'] = state_new
-        sub = self._sub_device_state.get(did, None)
-        if sub and sub.handler:
-            sub.handler(
-                did, MIoTDeviceState.ONLINE if state_new
-                else MIoTDeviceState.OFFLINE, sub.handler_ctx)
-        self.__request_show_devices_changed_notify()
+        state_old = self._device_list_cache[did].get('online', None)
+        became_online = self.__apply_device_state(did=did)
+        self.__on_devices_state_updated(
+            became_online_dids={did} if became_online else None)
+        if self._device_list_cache[did].get('online', None) != state_old:
+            self.__request_show_devices_changed_notify()
 
     @final
     async def __on_gw_device_list_changed(
@@ -1274,6 +1417,8 @@ class MIoTClient:
             payload=json.dumps(payload))
         if gw_list is None:
             _LOGGER.error('local mips get_dev_list_async failed, %s', did_list)
+            self.__request_refresh_gw_devices_by_group_id(
+                group_id=mips.group_id)
             return
         await self.__update_devices_from_gw_async(
             gw_list=gw_list, group_id=mips.group_id, filter_dids=[
@@ -1300,24 +1445,12 @@ class MIoTClient:
         self._device_list_lan[did]['push_available'] = lan_sub_new
         if did not in self._device_list_cache:
             return
-        self.__update_device_msg_sub(did=did)
-        if lan_state_new == self._device_list_cache[did].get('online', False):
-            return
-        state_old: Optional[bool] = self._device_list_cache[did].get(
-            'online', None)
-        state_new: Optional[bool] = self.__check_device_state(
-            self._device_list_cloud.get(did, {}).get('online', None),
-            self._device_list_gateway.get(did, {}).get('online', False),
-            lan_state_new)
-        if state_old == state_new:
-            return
-        self._device_list_cache[did]['online'] = state_new
-        sub = self._sub_device_state.get(did, None)
-        if sub and sub.handler:
-            sub.handler(
-                did, MIoTDeviceState.ONLINE if state_new
-                else MIoTDeviceState.OFFLINE, sub.handler_ctx)
-        self.__request_show_devices_changed_notify()
+        state_old = self._device_list_cache[did].get('online', None)
+        became_online = self.__apply_device_state(did=did)
+        self.__on_devices_state_updated(
+            became_online_dids={did} if became_online else None)
+        if self._device_list_cache[did].get('online', None) != state_old:
+            self.__request_show_devices_changed_notify()
 
     @final
     def __on_prop_msg(self, params: dict, ctx: Any) -> None:
@@ -1401,6 +1534,8 @@ class MIoTClient:
         for did, info in cloud_list.items():
             if did.startswith('blt.') or did.startswith('proxy.'):
                 info['online'] = True
+        cache_changed: bool = False
+        became_online_dids: set[str] = set()
         for did, info in self._device_list_cache.items():
             if filter_dids and did not in filter_dids:
                 continue
@@ -1411,6 +1546,11 @@ class MIoTClient:
             device_new = cloud_list.pop(did, None)
             if device_new:
                 cloud_state_new = device_new.get('online', None)
+                if any(
+                    k != 'online' and info.get(k) != v
+                    for k, v in device_new.items()
+                ):
+                    cache_changed = True
                 # Update cache device info
                 info.update(
                     {**device_new, 'online': state_old})
@@ -1418,35 +1558,25 @@ class MIoTClient:
                 self._device_list_cloud[did] = device_new
             else:
                 # Device deleted
-                self._device_list_cloud[did]['online'] = None
+                if did in self._device_list_cloud:
+                    self._device_list_cloud[did]['online'] = None
             if cloud_state_old == cloud_state_new:
                 # Cloud online status no change
                 continue
-            # Update sub from
-            self.__update_device_msg_sub(did=did)
-            state_new: Optional[bool] = self.__check_device_state(
-                cloud_state_new,
-                self._device_list_gateway.get(did, {}).get('online', False),
-                self._device_list_lan.get(did, {}).get('online', False))
-            if state_old == state_new:
-                # Online status no change
-                continue
-            info['online'] = state_new
-            # Call device state changed callback
-            sub = self._sub_device_state.get(did, None)
-            if sub and sub.handler:
-                sub.handler(
-                    did, MIoTDeviceState.ONLINE if state_new
-                    else MIoTDeviceState.OFFLINE, sub.handler_ctx)
+            if self.__apply_device_state(did=did):
+                became_online_dids.add(did)
+            if info.get('online', None) != state_old:
+                cache_changed = True
         # New devices
         self._device_list_cloud.update(cloud_list)
-        # Update storage
-        if not await self._storage.save_async(
+        # Update storage only when cached device data actually changed
+        if cache_changed and not await self._storage.save_async(
             domain='miot_devices',
             name=f'{self._uid}_{self._cloud_server}',
             data=self._device_list_cache
         ):
             _LOGGER.error('save device list to cache failed')
+        self.__on_devices_state_updated(became_online_dids=became_online_dids)
 
     @final
     async def __refresh_cloud_devices_async(self) -> None:
@@ -1465,7 +1595,7 @@ class MIoTClient:
                 lambda: self._main_loop.create_task(
                     self.__refresh_cloud_devices_async()))
             return
-        if not result and 'devices' not in result:
+        if not result or 'devices' not in result:
             self.__show_client_error_notify(
                 message=self._i18n.translate(
                     'miot.client.device_cloud_error'),  # type: ignore
@@ -1497,8 +1627,16 @@ class MIoTClient:
     async def __refresh_cloud_device_with_dids_async(
         self, dids: list[str]
     ) -> None:
+        if not dids:
+            return
         _LOGGER.debug('refresh cloud device with dids, %s', dids)
-        cloud_list = await self._http.get_devices_with_dids_async(dids=dids)
+        try:
+            cloud_list = await self._http.get_devices_with_dids_async(
+                dids=dids)
+        except Exception as err:  # pylint: disable=broad-exception-caught
+            _LOGGER.error(
+                'cloud http get_dev_list_async failed, %s, %s', dids, err)
+            return
         if cloud_list is None:
             _LOGGER.error('cloud http get_dev_list_async failed, %s', dids)
             return
@@ -1528,6 +1666,7 @@ class MIoTClient:
         _LOGGER.debug('update gw devices, %s, %s', group_id, filter_dids)
         if not gw_list and not filter_dids:
             return
+        became_online_dids: set[str] = set()
         for did, info in self._device_list_cache.items():
             if did not in filter_dids:
                 continue
@@ -1549,20 +1688,8 @@ class MIoTClient:
             info['group_id'] = group_id
             if (gw_state_old == gw_state_new) and (not gw_state_new):
                 continue
-            self.__update_device_msg_sub(did=did)
-            state_old: Optional[bool] = info.get('online', None)
-            state_new: Optional[bool] = self.__check_device_state(
-                self._device_list_cloud.get(did, {}).get('online', None),
-                gw_state_new,
-                self._device_list_lan.get(did, {}).get('online', False))
-            if state_old == state_new:
-                continue
-            info['online'] = state_new
-            sub = self._sub_device_state.get(did, None)
-            if sub and sub.handler:
-                sub.handler(
-                    did, MIoTDeviceState.ONLINE if state_new
-                    else MIoTDeviceState.OFFLINE, sub.handler_ctx)
+            if self.__apply_device_state(did=did):
+                became_online_dids.add(did)
         # New devices or device home info changed
         for did, info in gw_list.items():
             self._device_list_gateway[did] = {**info, 'group_id': group_id}
@@ -1573,21 +1700,9 @@ class MIoTClient:
             self._device_list_cache[did]['group_id'] = group_id
             _LOGGER.info(
                 'move device %s from %s to %s', did, group_id_old, group_id)
-            self.__update_device_msg_sub(did=did)
-            state_old: Optional[bool] = self._device_list_cache[did].get(
-                'online', None)
-            state_new: Optional[bool] = self.__check_device_state(
-                self._device_list_cloud.get(did, {}).get('online', None),
-                info.get('online', False),
-                self._device_list_lan.get(did, {}).get('online', False))
-            if state_old == state_new:
-                continue
-            self._device_list_cache[did]['online'] = state_new
-            sub = self._sub_device_state.get(did, None)
-            if sub and sub.handler:
-                sub.handler(
-                    did, MIoTDeviceState.ONLINE if state_new
-                    else MIoTDeviceState.OFFLINE, sub.handler_ctx)
+            if self.__apply_device_state(did=did):
+                became_online_dids.add(did)
+        self.__on_devices_state_updated(became_online_dids=became_online_dids)
 
     @final
     async def __refresh_gw_devices_with_group_id_async(
@@ -1643,6 +1758,7 @@ class MIoTClient:
                     0, lambda: self._main_loop.create_task(
                         self.__refresh_gw_devices_with_group_id_async(
                             group_id=group_id))))
+            return
         if refresh_timer:
             return
         self._mips_local_state_changed_timers[group_id] = (
