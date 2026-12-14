@@ -81,6 +81,10 @@ _LOGGER = logging.getLogger(__name__)
 
 REFRESH_PROPS_DELAY = 0.2
 REFRESH_PROPS_RETRY_DELAY = 3
+CLOUD_CHECK_INTERVAL = 60
+CLOUD_RECONCILE_INTERVAL = 300
+CLOUD_RESUBSCRIBE_INTERVAL = 900
+_UNSET = object()
 REFRESH_CLOUD_DEVICES_DELAY = 6
 REFRESH_CLOUD_DEVICES_RETRY_DELAY = 60
 REFRESH_GATEWAY_DEVICES_DELAY = 3
@@ -240,6 +244,10 @@ class MIoTClient:
 
         # Refresh prop
         self._refresh_props_list = {}
+        # Only properties requested by readable entities can be polled.
+        self._readable: dict[str, dict[tuple[int, int], Any]] = {}
+        self._last_resubscribe: dict[str, float] = {}
+        self._reconcile_timer: Optional[asyncio.TimerHandle] = None
         self._refresh_props_timer = None
         self._refresh_props_retry_count = 0
 
@@ -375,12 +383,19 @@ class MIoTClient:
             await self._miot_lan.vote_for_lan_ctrl_async(
                 key=f'{self._uid}-{self._cloud_server}', vote=False)
 
+        self._reconcile_timer = self._main_loop.call_later(
+            CLOUD_CHECK_INTERVAL, self.__reconcile_cloud)
         _LOGGER.info('init_async, %s, %s', self._uid, self._cloud_server)
 
     async def deinit_async(self) -> None:
         self._network.unsub_network_status(
             key=f'{self._uid}-{self._cloud_server}')
         # Cancel refresh props
+        if self._reconcile_timer:
+            self._reconcile_timer.cancel()
+            self._reconcile_timer = None
+        self._readable.clear()
+        self._last_resubscribe.clear()
         if self._refresh_props_timer:
             self._refresh_props_timer.cancel()
             self._refresh_props_timer = None
@@ -721,6 +736,7 @@ class MIoTClient:
         if did not in self._device_list_cache:
             raise MIoTClientError(f'did not exist, {did}')
         key: str = f'{did}|{siid}|{piid}'
+        self._readable.setdefault(did, {}).setdefault((siid, piid), _UNSET)
         if key in self._refresh_props_list:
             return
         self._refresh_props_list[key] = {
@@ -854,6 +870,8 @@ class MIoTClient:
     def unsub_prop(
         self, did: str, siid: Optional[int] = None, piid: Optional[int] = None
     ) -> bool:
+        if siid is not None and piid is not None:
+            self._readable.get(did, {}).pop((siid, piid), None)
         topic = (
             f'{did}/p/'
             f'{"#" if siid is None or piid is None else f"{siid}/{piid}"}')
@@ -909,6 +927,8 @@ class MIoTClient:
         if did not in self._device_list_cache:
             return
         sub_from = self._sub_source_list.pop(did, None)
+        self._readable.pop(did, None)
+        self._last_resubscribe.pop(did, None)
         # Unsub
         if sub_from:
             self.__unsub_from(sub_from, did)
@@ -1027,6 +1047,10 @@ class MIoTClient:
         # Sub new
         self.__sub_from(from_new, did)
         self._sub_source_list[did] = from_new
+        # LAN presence can mask a cloud disconnect, so entities may never
+        # receive the ONLINE transition that normally refreshes their values.
+        if from_new == 'cloud':
+            self.__refresh_readable(did)
         _LOGGER.info(
             'device sub changed, %s, from %s to %s', did, from_old, from_new)
 
@@ -1324,6 +1348,11 @@ class MIoTClient:
         """params MUST contain did, siid, piid, value"""
         # BLE device has no online/offline msg
         try:
+            props = self._readable.get(params['did'], {})
+            key = (params['siid'], params['piid'])
+            if key in props:
+                # A new tuple also identifies pushes arriving during a read.
+                props[key] = (self._main_loop.time(), params['value'])
             subs: list[MIoTClientSub] = list(self._sub_tree.iter_match(
                 f'{params["did"]}/p/{params["siid"]}/{params["piid"]}'))
             for sub in subs:
@@ -1653,6 +1682,34 @@ class MIoTClient:
                         group_id=group_id))))
 
     @final
+    def __refresh_readable(self, did: str, stale_only: bool = False) -> None:
+        cutoff = self._main_loop.time() - CLOUD_RECONCILE_INTERVAL
+        for (siid, piid), sample in self._readable.get(did, {}).items():
+            if stale_only and sample is not _UNSET and sample[0] > cutoff:
+                continue
+            self.request_refresh_prop(did, siid, piid)
+
+    def __reconcile_cloud(self) -> None:
+        self._reconcile_timer = self._main_loop.call_later(
+            CLOUD_CHECK_INTERVAL, self.__reconcile_cloud)
+        if not self._network.network_status:
+            return
+        for did, source in self._sub_source_list.items():
+            if source == 'cloud' and did in self._device_list_cache:
+                self.__refresh_readable(did, stale_only=True)
+
+    def __repair_cloud_subscription(self, did: str) -> None:
+        now = self._main_loop.time()
+        last = self._last_resubscribe.get(did)
+        if last is not None and now - last < CLOUD_RESUBSCRIBE_INTERVAL:
+            return
+        self._last_resubscribe[did] = now
+        # MipsCloudClient deduplicates registrations by topic.
+        self._mips_cloud.unsub_prop(did=did)
+        self._mips_cloud.sub_prop(did=did, handler=self.__on_prop_msg)
+        _LOGGER.warning('Cloud property drift, renewed subscription for %s', did)
+
+    @final
     async def __refresh_props_from_cloud(self, patch_len: int = 150) -> bool:
         if not self._network.network_status:
             return False
@@ -1666,6 +1723,9 @@ class MIoTClient:
             for _ in range(patch_len):
                 key, value = self._refresh_props_list.popitem()
                 request_list[key] = value
+        before = {
+            key: self._readable.get(p['did'], {}).get((p['siid'], p['piid']))
+            for key, p in request_list.items()}
         try:
             results = await self._http.get_props_async(
                 params=list(request_list.values()))
@@ -1679,10 +1739,22 @@ class MIoTClient:
                     or 'value' not in result
                 ):
                     continue
-                request_list.pop(
-                    f'{result["did"]}|{result["siid"]}|{result["piid"]}',
-                    None)
+                did = result['did']
+                key = f'{did}|{result["siid"]}|{result["piid"]}'
+                if request_list.pop(key, None) is None or result.get('code', 0):
+                    continue
+                sample = before[key]
+                current = self._readable.get(did, {}).get(
+                    (result['siid'], result['piid']))
+                if current is not sample or current is None:
+                    continue
                 self.__on_prop_msg(params=result, ctx=None)
+                if (sample is not _UNSET
+                        and self._sub_source_list.get(did) == 'cloud'
+                        and self._main_loop.time() - sample[0]
+                        >= CLOUD_RECONCILE_INTERVAL
+                        and sample[1] != result['value']):
+                    self.__repair_cloud_subscription(did)
             if request_list:
                 _LOGGER.info(
                     'refresh props failed, cloud, %s',
