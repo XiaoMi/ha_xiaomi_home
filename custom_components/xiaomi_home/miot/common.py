@@ -135,7 +135,7 @@ class MIoTHttp:
             full_url = f'{url}?{encoded_params}'
         request = Request(full_url, method='GET', headers=headers or {})
         content: Optional[bytes] = None
-        with urlopen(request) as response:
+        with urlopen(request, timeout=30) as response:
             content = response.read()
         return str(content, 'utf-8') if content else None
 
