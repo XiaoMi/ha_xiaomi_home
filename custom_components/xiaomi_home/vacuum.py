@@ -143,6 +143,12 @@ class Vacuum(MIoTServiceEntity, StateVacuumEntity):
                 for item in prop.value_list.items:
                     item_str: str = item.name
                     item_name: str = re.sub(r'[^a-z]', '', item_str)
+                    # On the 5 Pro these are normal mid-clean recharge states.
+                    if miot_device.model == 'xiaomi.vacuum.ov21cn':
+                        if item_name == 'breakcharging':
+                            item_name = 'charging'
+                        elif item_name == 'gochargebreak':
+                            item_name = 'gocharging'
                     if item_name in {
                             'charging', 'charged', 'chargingcompleted',
                             'fullcharge', 'fullpower', 'findchargerpause',
