@@ -87,9 +87,12 @@ class BinarySensor(MIoTPropertyEntity, BinarySensorEntity):
         self._attr_device_class = spec.device_class
 
     @property
-    def is_on(self) -> bool:
-        """On/Off state. True if the binary sensor is on, False otherwise."""
+    def is_on(self) -> bool | None:
+        """Return the binary sensor state."""
         if self.spec.name == 'contact-state':
+            # Inverting an unread contact would report an open door.
+            if self._value is None:
+                return None
             return bool(self._value) is False
         elif self.spec.name == 'occupancy-status':
             return bool(self._value)
