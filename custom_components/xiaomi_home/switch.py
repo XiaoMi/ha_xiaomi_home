@@ -88,8 +88,10 @@ class Switch(MIoTPropertyEntity, SwitchEntity):
         self._attr_device_class = spec.device_class
 
     @property
-    def is_on(self) -> bool:
-        """On/Off state."""
+    def is_on(self) -> bool | None:
+        """Return the switch state, or None while awaiting power status."""
+        if self._value is None and self.spec.name == 'on':
+            return None
         return self._value is True
 
     async def async_turn_on(self, **kwargs: Any) -> None:
