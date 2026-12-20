@@ -80,6 +80,8 @@ _LOGGER = logging.getLogger(__name__)
 
 
 REFRESH_PROPS_DELAY = 0.2
+# Larger per-device reads can return -704220043 for every property.
+CLOUD_PROP_LIMITS = {'chuangmi.camera.81ac1': 8}
 REFRESH_PROPS_RETRY_DELAY = 3
 REFRESH_CLOUD_DEVICES_DELAY = 6
 REFRESH_CLOUD_DEVICES_RETRY_DELAY = 60
@@ -1666,23 +1668,52 @@ class MIoTClient:
             for _ in range(patch_len):
                 key, value = self._refresh_props_list.popitem()
                 request_list[key] = value
+        # Leave excess properties queued for the next normal refresh cycle.
+        counts: dict[str, int] = {}
+        limited = set()
+        for key, prop in list(request_list.items()):
+            did = prop['did']
+            model = self._device_list_cache.get(did, {}).get('model')
+            limit = CLOUD_PROP_LIMITS.get(model)
+            if limit is None:
+                continue
+            if counts.get(did, 0) >= limit:
+                self._refresh_props_list[key] = request_list.pop(key)
+                continue
+            counts[did] = counts.get(did, 0) + 1
+            limited.add(key)
+
         try:
-            results = await self._http.get_props_async(
-                params=list(request_list.values()))
-            if not results:
-                raise MIoTClientError('get_props_async failed')
-            for result in results:
-                if (
-                    'did' not in result
-                    or 'siid' not in result
-                    or 'piid' not in result
-                    or 'value' not in result
-                ):
-                    continue
-                request_list.pop(
-                    f'{result["did"]}|{result["siid"]}|{result["piid"]}',
-                    None)
-                self.__on_prop_msg(params=result, ctx=None)
+            batch = list(request_list.values())
+            for attempt in range(2):
+                results = await self._http.get_props_async(
+                    params=batch)
+                if not results:
+                    raise MIoTClientError('get_props_async failed')
+                for result in results:
+                    if (
+                        'did' not in result
+                        or 'siid' not in result
+                        or 'piid' not in result
+                        or 'value' not in result
+                    ):
+                        continue
+                    key = f'{result["did"]}|{result["siid"]}|{result["piid"]}'
+                    if key in limited and (
+                        result['value'] is None
+                        or result.get('code', 0) != 0
+                    ):
+                        continue
+                    request_list.pop(key, None)
+                    self.__on_prop_msg(params=result, ctx=None)
+                if attempt or not limited:
+                    break
+                # Retry only missing camera values once, never other devices.
+                batch = [prop for key, prop in request_list.items()
+                         if key in limited]
+                if not batch:
+                    break
+                await asyncio.sleep(REFRESH_PROPS_DELAY)
             if request_list:
                 _LOGGER.info(
                     'refresh props failed, cloud, %s',
