@@ -725,30 +725,34 @@ class _MipsClient(ABC):
                 'mips sub internal pending, but mqtt is None or disconnected')
             return
         subbed_count = 1
-        for topic in list(self._mips_sub_pending_map.keys()):
+        pending = self._mips_sub_pending_map
+        for topic in list(pending):
             if subbed_count > self.MIPS_SUB_PATCH:
                 break
-            count = self._mips_sub_pending_map[topic]
+            count = pending[topic]
             if count > 3:
-                self._mips_sub_pending_map.pop(topic)
+                pending.pop(topic)
                 self.log_error(f'retry mips sub internal error, {topic}')
                 continue
             subbed_count += 1
             result = mid = None
             try:
                 result, mid = self._mqtt.subscribe(topic, qos=self.MIPS_QOS)
-                if result == MQTT_ERR_SUCCESS:
-                    self._mips_sub_pending_map.pop(topic)
-                    self.log_debug(f'mips sub internal success, {topic}')
-                    continue
             except Exception as err:  # pylint: disable=broad-exception-caught
                 # Catch all exception
                 self.log_error(f'mips sub internal error, {topic}. {err}')
-            self._mips_sub_pending_map[topic] = count+1
+            # subscribe() can synchronously disconnect and replace the queue.
+            if pending is not self._mips_sub_pending_map:
+                return
+            if result == MQTT_ERR_SUCCESS:
+                pending.pop(topic)
+                self.log_debug(f'mips sub internal success, {topic}')
+                continue
+            pending[topic] = count+1
             self.log_error(
                 f'retry mips sub internal, {count}, {topic}, {result}, {mid}')
 
-        if len(self._mips_sub_pending_map):
+        if pending:
             self._mips_sub_pending_timer = self._internal_loop.call_later(
                 self.MIPS_SUB_INTERVAL,
                 self.__mips_sub_internal_pending_handler, None)
