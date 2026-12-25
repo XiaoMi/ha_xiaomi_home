@@ -83,7 +83,8 @@ REFRESH_PROPS_DELAY = 0.2
 REFRESH_PROPS_RETRY_DELAY = 3
 REFRESH_CLOUD_DEVICES_DELAY = 6
 REFRESH_CLOUD_DEVICES_RETRY_DELAY = 60
-BLE_STATE_REFRESH_INTERVAL = 15 * 60
+BLE_STATE_REFRESH_INTERVAL = 30 * 60
+BLE_PUSH_GRACE_PERIOD = 30 * 60
 REFRESH_GATEWAY_DEVICES_DELAY = 3
 
 @dataclass
@@ -1544,15 +1545,20 @@ class MIoTClient:
     def __accept_ble_status(
         self, did: str, online: Optional[bool], started: Optional[float]
     ) -> bool:
-        """Ignore missing status and snapshots overtaken by a live report."""
-        if not isinstance(online, bool) or (
-            started is not None and self._ble_last_push.get(did, -1) >= started
-        ):
+        """Ignore missing status and stale offline reports after a BLE push."""
+        if not isinstance(online, bool):
             return False
         if online:
             self._ble_offline.discard(did)
-        else:
-            self._ble_offline.add(did)
+            return True
+        # Use the request start so a push received in flight also wins.
+        last_push = self._ble_last_push.get(did)
+        if last_push is not None:
+            if started is None:
+                started = self._main_loop.time()
+            if started - last_push < BLE_PUSH_GRACE_PERIOD:
+                return False
+        self._ble_offline.add(did)
         return True
 
     def __stop_ble_refresh(self) -> None:

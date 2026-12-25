@@ -2,7 +2,7 @@
 """Device availability and cloud subscriptions in MIoTClient."""
 import asyncio
 import sys
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, call
 
 import pytest
 import pytest_asyncio
@@ -117,6 +117,8 @@ async def test_ble_refresh_and_local_recovery(cloud_client, did):
     from miot.miot_client import CtrlMode
 
     client = cloud_client
+    client._main_loop = Mock()
+    client._main_loop.time.return_value = 0
     client._ctrl_mode = CtrlMode.AUTO
     gateway = client._mips_local['hub'] = Mock()
     client._device_list_gateway[did].update(
@@ -133,17 +135,81 @@ async def test_ble_refresh_and_local_recovery(cloud_client, did):
 
     # A local push arriving during a refresh wins over the older snapshot.
     async def stale_snapshot(dids):
+        client._main_loop.time.return_value = 1
         push({'did': dids[0], 'siid': 2, 'piid': 1, 'value': 23}, None)
         return {did: {'online': False}}
 
     read.side_effect = stale_snapshot
     await client._MIoTClient__refresh_ble_status_async()
     assert client.device_list[did]['online'] is True
+    # A cached gateway status alone cannot extend protection past 30 minutes.
+    read.side_effect = None
+    client._main_loop.time.return_value = 1800
+    await client._MIoTClient__refresh_ble_status_async()
+    assert client.device_list[did]['online'] is True
+    client._main_loop.time.return_value = 1801
     read.side_effect = [None, {}, {did: {}}, {did: {'online': False}},
                         {did: {'online': True}}]
     for expected in (True, True, True, False, True):
         await client._MIoTClient__refresh_ble_status_async()
         assert client.device_list[did]['online'] is expected
+
+
+@pytest.mark.github
+@pytest.mark.asyncio
+@pytest.mark.parametrize('did', ['blt.1'])
+async def test_ble_push_renews_grace_period(cloud_client, did):
+    from miot.miot_mips import MIoTDeviceState
+
+    client = cloud_client
+    client._main_loop = Mock()
+    client._main_loop.time.return_value = 0
+    update = client._MIoTClient__update_devices_from_cloud_async
+    await update({did: {'did': did, 'online': True}})
+    on_state = Mock()
+    client.sub_device_state(did, on_state)
+    prop = {'did': did, 'siid': 2, 'piid': 1, 'value': 23}
+    client._mips_cloud.sub_prop.call_args.kwargs['handler'](prop, None)
+    client._main_loop.time.return_value = 600
+    await update({did: {'online': False}}, refresh_started=600)
+    assert client.device_list[did]['online'] is True
+
+    # An event while already online starts a new window for this device.
+    client._mips_cloud.sub_event.call_args.kwargs['handler'](
+        {'did': did, 'siid': 2, 'eiid': 1, 'arguments': []}, None)
+    client._main_loop.time.return_value = 2400
+    # The response crosses the boundary. Use the request start time.
+    await update({did: {'online': False}}, refresh_started=2399)
+    assert client.device_list[did]['online'] is True
+    on_state.assert_not_called()
+    # A property read does not restart the window.
+    client._MIoTClient__on_prop_msg(prop, None)
+    await update({did: {'online': False}}, refresh_started=2400)
+    assert client.device_list[did]['online'] is False
+    on_state.assert_called_once_with(did, MIoTDeviceState.OFFLINE, None)
+
+
+@pytest.mark.github
+@pytest.mark.asyncio
+@pytest.mark.parametrize('did', ['blt.1'])
+async def test_ble_refresh_after_failure(cloud_client, did, monkeypatch):
+    from miot import miot_client as miot
+
+    client = cloud_client
+    await client._MIoTClient__update_devices_from_cloud_async(
+        {did: {'did': did, 'online': True}})
+    read = client._http.get_devices_with_dids_async
+    read.side_effect = [TimeoutError(), {did: {'online': True}}]
+    on_state = Mock()
+    client.sub_device_state(did, on_state)
+    sleep = AsyncMock(side_effect=[None, None, asyncio.CancelledError()])
+    monkeypatch.setattr(miot, 'asyncio', Mock(sleep=sleep))
+    with pytest.raises(asyncio.CancelledError):
+        await client._MIoTClient__refresh_ble_states_async()
+    assert sleep.await_args_list == [call(1800)] * 3
+    assert read.await_count == 2
+    assert client.device_list[did]['online'] is True
+    on_state.assert_not_called()
 
 
 @pytest.mark.github
