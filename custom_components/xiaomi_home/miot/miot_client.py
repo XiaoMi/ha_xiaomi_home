@@ -84,7 +84,9 @@ REFRESH_PROPS_RETRY_DELAY = 3
 REFRESH_CLOUD_DEVICES_DELAY = 6
 REFRESH_CLOUD_DEVICES_RETRY_DELAY = 60
 BLE_STATE_REFRESH_INTERVAL = 30 * 60
-BLE_PUSH_GRACE_PERIOD = 30 * 60
+# Allow for a 50-minute BLE advertising interval plus 10 minutes of margin.
+# Expiry only permits an explicit cloud offline report to take effect.
+BLE_PUSH_GRACE_PERIOD = 60 * 60
 REFRESH_GATEWAY_DEVICES_DELAY = 3
 
 @dataclass

@@ -142,12 +142,15 @@ async def test_ble_refresh_and_local_recovery(cloud_client, did):
     read.side_effect = stale_snapshot
     await client._MIoTClient__refresh_ble_status_async()
     assert client.device_list[did]['online'] is True
-    # A cached gateway status alone cannot extend protection past 30 minutes.
+    # The first 30-minute poll and the last second of the hour are protected.
     read.side_effect = None
-    client._main_loop.time.return_value = 1800
-    await client._MIoTClient__refresh_ble_status_async()
-    assert client.device_list[did]['online'] is True
-    client._main_loop.time.return_value = 1801
+    pushed_at = client._main_loop.time.return_value
+    for elapsed in (30 * 60, 60 * 60 - 1):
+        client._main_loop.time.return_value = pushed_at + elapsed
+        await client._MIoTClient__refresh_ble_status_async()
+        assert client.device_list[did]['online'] is True
+    # At one hour a cached gateway status cannot override explicit offline.
+    client._main_loop.time.return_value = pushed_at + 60 * 60
     read.side_effect = [None, {}, {did: {}}, {did: {'online': False}},
                         {did: {'online': True}}]
     for expected in (True, True, True, False, True):
@@ -177,14 +180,15 @@ async def test_ble_push_renews_grace_period(cloud_client, did):
     # An event while already online starts a new window for this device.
     client._mips_cloud.sub_event.call_args.kwargs['handler'](
         {'did': did, 'siid': 2, 'eiid': 1, 'arguments': []}, None)
-    client._main_loop.time.return_value = 2400
+    expires_at = client._main_loop.time.return_value + 60 * 60
+    client._main_loop.time.return_value = expires_at
     # The response crosses the boundary. Use the request start time.
-    await update({did: {'online': False}}, refresh_started=2399)
+    await update({did: {'online': False}}, refresh_started=expires_at - 1)
     assert client.device_list[did]['online'] is True
     on_state.assert_not_called()
     # A property read does not restart the window.
     client._MIoTClient__on_prop_msg(prop, None)
-    await update({did: {'online': False}}, refresh_started=2400)
+    await update({did: {'online': False}}, refresh_started=expires_at)
     assert client.device_list[did]['online'] is False
     on_state.assert_called_once_with(did, MIoTDeviceState.OFFLINE, None)
 
