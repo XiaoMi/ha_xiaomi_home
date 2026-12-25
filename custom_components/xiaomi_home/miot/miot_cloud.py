@@ -625,6 +625,11 @@ class MIoTHttpClient:
                     'fw_version', None)
             }
 
+            # A missing BLE status is not an explicit offline report.
+            if did.startswith('blt.') and not isinstance(
+                    device.get('isOnline'), bool):
+                device_infos[did].pop('online')
+
         next_start_did = res_obj.get('next_start_did', None)
         if res_obj.get('has_more', False) and next_start_did:
             device_infos.update(await self.__get_device_list_page_async(

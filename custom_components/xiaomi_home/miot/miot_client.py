@@ -83,6 +83,7 @@ REFRESH_PROPS_DELAY = 0.2
 REFRESH_PROPS_RETRY_DELAY = 3
 REFRESH_CLOUD_DEVICES_DELAY = 6
 REFRESH_CLOUD_DEVICES_RETRY_DELAY = 60
+BLE_STATE_REFRESH_INTERVAL = 15 * 60
 REFRESH_GATEWAY_DEVICES_DELAY = 3
 
 @dataclass
@@ -237,6 +238,9 @@ class MIoTClient:
         self._refresh_token_timer = None
         self._refresh_cert_timer = None
         self._refresh_cloud_devices_timer = None
+        self._ble_refresh_task: Optional[asyncio.Task] = None
+        self._ble_last_push: dict[str, float] = {}
+        self._ble_offline: set[str] = set()
 
         # Refresh prop
         self._refresh_props_list = {}
@@ -378,6 +382,7 @@ class MIoTClient:
         _LOGGER.info('init_async, %s, %s', self._uid, self._cloud_server)
 
     async def deinit_async(self) -> None:
+        self.__stop_ble_refresh()
         self._network.unsub_network_status(
             key=f'{self._uid}-{self._cloud_server}')
         # Cancel refresh props
@@ -989,7 +994,7 @@ class MIoTClient:
         elif sub_from in self._mips_local:
             mips = self._mips_local[sub_from]
         if mips is not None:
-            mips.sub_prop(did=did, handler=self.__on_prop_msg)
+            mips.sub_prop(did=did, handler=self.__on_prop_push)
             mips.sub_event(did=did, handler=self.__on_event_msg)
 
     @final
@@ -1012,10 +1017,11 @@ class MIoTClient:
             ):
                 from_new = 'lan'
 
-        if (
-            from_new is None
-            and did in self._device_list_cloud
-            and self._device_list_cloud[did].get('online', False)
+        # A BLE device may resume reporting without an online notification.
+        # Keep listening while offline, but never for a removed device.
+        cloud_state = self._device_list_cloud.get(did, {}).get('online')
+        if from_new is None and (
+            cloud_state or (did.startswith('blt.') and cloud_state is False)
         ):
             from_new = 'cloud'
         if (from_new == from_old) and (from_new=='cloud' or from_new=='lan'):
@@ -1097,11 +1103,20 @@ class MIoTClient:
         self, key: str, state: bool
     ) -> None:
         _LOGGER.info('cloud mips state changed, %s, %s', key, state)
+        self.__stop_ble_refresh()
         if state:
             # Connect
             self.__request_refresh_cloud_devices(immediately=True)
+            if any(did.startswith('blt.') for did in self._device_list_cache):
+                self._ble_refresh_task = self._main_loop.create_task(
+                    self.__refresh_ble_states_async())
             # Sub cloud device state
             for did in list(self._device_list_cache.keys()):
+                # disconnect() clears the MQTT matcher, even when the
+                # selected source for an offline BLE device stays the same.
+                if (did.startswith('blt.')
+                        and self._sub_source_list.get(did) == 'cloud'):
+                    self.__sub_from('cloud', did)
                 self._mips_cloud.sub_device_state(
                     did=did, handler=self.__on_cloud_device_state_changed)
         else:
@@ -1117,11 +1132,7 @@ class MIoTClient:
                 self.__update_device_msg_sub(did=did)
                 state_old: Optional[bool] = self._device_list_cache[did].get(
                     'online', None)
-                state_new: Optional[bool] = self.__check_device_state(
-                    False,
-                    self._device_list_gateway.get(
-                        did, {}).get('online', False),
-                    self._device_list_lan.get(did, {}).get('online', False))
+                state_new: Optional[bool] = self.__check_device_state(did)
                 if state_old == state_new:
                     continue
                 self._device_list_cache[did]['online'] = state_new
@@ -1163,10 +1174,7 @@ class MIoTClient:
                 self.__update_device_msg_sub(did=did)
                 state_old: Optional[bool] = self._device_list_cache.get(
                     did, {}).get('online', None)
-                state_new: Optional[bool] = self.__check_device_state(
-                    self._device_list_cloud.get(did, {}).get('online', None),
-                    False,
-                    self._device_list_lan.get(did, {}).get('online', False))
+                state_new: Optional[bool] = self.__check_device_state(did)
                 if state_old == state_new:
                     continue
                 self._device_list_cache[did]['online'] = state_new
@@ -1210,11 +1218,7 @@ class MIoTClient:
                 self.__update_device_msg_sub(did=did)
                 state_old: Optional[bool] = self._device_list_cache.get(
                     did, {}).get('online', None)
-                state_new: Optional[bool] = self.__check_device_state(
-                    self._device_list_cloud.get(did, {}).get('online', None),
-                    self._device_list_gateway.get(
-                        did, {}).get('online', False),
-                    False)
+                state_new: Optional[bool] = self.__check_device_state(did)
                 if state_old == state_new:
                     continue
                 self._device_list_cache[did]['online'] = state_new
@@ -1239,12 +1243,13 @@ class MIoTClient:
         if did not in self._device_list_cache:
             return
         self.__update_device_msg_sub(did=did)
+        self.__publish_device_state(did)
+
+    @final
+    def __publish_device_state(self, did: str) -> None:
         state_old: Optional[bool] = self._device_list_cache[did].get(
             'online', None)
-        state_new: Optional[bool] = self.__check_device_state(
-            cloud_state_new,
-            self._device_list_gateway.get(did, {}).get('online', False),
-            self._device_list_lan.get(did, {}).get('online', False))
+        state_new: Optional[bool] = self.__check_device_state(did)
         if state_old == state_new:
             return
         self._device_list_cache[did]['online'] = state_new
@@ -1305,10 +1310,7 @@ class MIoTClient:
             return
         state_old: Optional[bool] = self._device_list_cache[did].get(
             'online', None)
-        state_new: Optional[bool] = self.__check_device_state(
-            self._device_list_cloud.get(did, {}).get('online', None),
-            self._device_list_gateway.get(did, {}).get('online', False),
-            lan_state_new)
+        state_new: Optional[bool] = self.__check_device_state(did)
         if state_old == state_new:
             return
         self._device_list_cache[did]['online'] = state_new
@@ -1320,9 +1322,28 @@ class MIoTClient:
         self.__request_show_devices_changed_notify()
 
     @final
+    def __on_ble_push(self, did: str) -> None:
+        if not isinstance(did, str) or not did.startswith('blt.'):
+            return
+        cloud = self._device_list_cloud.get(did, {})
+        if did not in self._device_list_cache or cloud.get('online') is None:
+            return
+        self._ble_last_push[did] = self._main_loop.time()
+        self._ble_offline.discard(did)
+        if self._sub_source_list.get(did) == 'cloud':
+            cloud['online'] = True
+        if not self._device_list_cache[did].get('online'):
+            self.__publish_device_state(did)
+
+    @final
+    def __on_prop_push(self, params: dict, ctx: Any) -> None:
+        # Property reads can return cached values. Only pushes prove activity.
+        self.__on_ble_push(params.get('did', ''))
+        self.__on_prop_msg(params, ctx)
+
+    @final
     def __on_prop_msg(self, params: dict, ctx: Any) -> None:
         """params MUST contain did, siid, piid, value"""
-        # BLE device has no online/offline msg
         try:
             subs: list[MIoTClientSub] = list(self._sub_tree.iter_match(
                 f'{params["did"]}/p/{params["siid"]}/{params["piid"]}'))
@@ -1333,6 +1354,7 @@ class MIoTClient:
 
     @final
     def __on_event_msg(self, params: dict, ctx: Any) -> None:
+        self.__on_ble_push(params.get('did', ''))
         try:
             subs: list[MIoTClientSub] = list(self._sub_tree.iter_match(
                 f'{params["did"]}/e/{params["siid"]}/{params["eiid"]}'))
@@ -1342,9 +1364,14 @@ class MIoTClient:
             _LOGGER.error('on event msg error, %s, %s', params, err)
 
     @final
-    def __check_device_state(
-        self, cloud_state: Optional[bool], gw_state: bool, lan_state: bool
-    ) -> Optional[bool]:
+    def __check_device_state(self, did: str) -> Optional[bool]:
+        cloud_state = self._device_list_cloud.get(did, {}).get('online')
+        # A hub may still list a battery-powered BLE device as reachable.
+        # Only an explicit cloud report overrides that cached gateway state.
+        if did in self._ble_offline:
+            return False
+        gw_state = self._device_list_gateway.get(did, {}).get('online', False)
+        lan_state = self._device_list_lan.get(did, {}).get('online', False)
         if cloud_state is None and not gw_state and not lan_state:
             # Device remove
             return None
@@ -1388,18 +1415,17 @@ class MIoTClient:
     @final
     async def __update_devices_from_cloud_async(
         self, cloud_list: dict[str, dict],
-        filter_dids: Optional[list[str]] = None
+        filter_dids: Optional[list[str]] = None,
+        refresh_started: Optional[float] = None
     ) -> None:
         """Update cloud devices.
         NOTICE: This function will operate the cloud_list
         """
-        # MIoT cloud may not publish the online state updating message
-        # for the BLE device. Assume that all BLE devices are online.
         # MIoT cloud does not publish the online state updating message for the
         # child device under the proxy gateway (eg, VRF air conditioner
         # controller). Assume that all proxy gateway child devices are online.
         for did, info in cloud_list.items():
-            if did.startswith('blt.') or did.startswith('proxy.'):
+            if did.startswith('proxy.'):
                 info['online'] = True
         for did, info in self._device_list_cache.items():
             if filter_dids and did not in filter_dids:
@@ -1410,6 +1436,10 @@ class MIoTClient:
             cloud_state_new: Optional[bool] = None
             device_new = cloud_list.pop(did, None)
             if device_new:
+                if did.startswith('blt.') and not self.__accept_ble_status(
+                        did, device_new.get('online'), refresh_started):
+                    # The device exists. Reserve None for removed devices.
+                    device_new['online'] = bool(cloud_state_old)
                 cloud_state_new = device_new.get('online', None)
                 # Update cache device info
                 info.update(
@@ -1418,16 +1448,17 @@ class MIoTClient:
                 self._device_list_cloud[did] = device_new
             else:
                 # Device deleted
+                self._ble_offline.discard(did)
+                self._ble_last_push.pop(did, None)
                 self._device_list_cloud[did]['online'] = None
-            if cloud_state_old == cloud_state_new:
+            if cloud_state_old == cloud_state_new and not (
+                did.startswith('blt.') and cloud_state_new is False
+            ):
                 # Cloud online status no change
                 continue
             # Update sub from
             self.__update_device_msg_sub(did=did)
-            state_new: Optional[bool] = self.__check_device_state(
-                cloud_state_new,
-                self._device_list_gateway.get(did, {}).get('online', False),
-                self._device_list_lan.get(did, {}).get('online', False))
+            state_new: Optional[bool] = self.__check_device_state(did)
             if state_old == state_new:
                 # Online status no change
                 continue
@@ -1455,6 +1486,7 @@ class MIoTClient:
         if self._refresh_cloud_devices_timer:
             self._refresh_cloud_devices_timer.cancel()
             self._refresh_cloud_devices_timer = None
+        refresh_started = self._main_loop.time()
         try:
             result = await self._http.get_devices_async(
                 home_ids=list(self._entry_data.get('home_selected', {}).keys()))
@@ -1475,7 +1507,8 @@ class MIoTClient:
             self.__show_client_error_notify(
                 message=None, notify_key='device_cloud')
         cloud_list: dict[str, dict] = result['devices']
-        await self.__update_devices_from_cloud_async(cloud_list=cloud_list)
+        await self.__update_devices_from_cloud_async(
+            cloud_list=cloud_list, refresh_started=refresh_started)
         # Update lan device
         if (
             self._ctrl_mode == CtrlMode.AUTO
@@ -1498,13 +1531,63 @@ class MIoTClient:
         self, dids: list[str]
     ) -> None:
         _LOGGER.debug('refresh cloud device with dids, %s', dids)
+        refresh_started = self._main_loop.time()
         cloud_list = await self._http.get_devices_with_dids_async(dids=dids)
         if cloud_list is None:
             _LOGGER.error('cloud http get_dev_list_async failed, %s', dids)
             return
         await self.__update_devices_from_cloud_async(
-            cloud_list=cloud_list, filter_dids=dids)
+            cloud_list=cloud_list, filter_dids=dids,
+            refresh_started=refresh_started)
         self.__request_show_devices_changed_notify()
+
+    def __accept_ble_status(
+        self, did: str, online: Optional[bool], started: Optional[float]
+    ) -> bool:
+        """Ignore missing status and snapshots overtaken by a live report."""
+        if not isinstance(online, bool) or (
+            started is not None and self._ble_last_push.get(did, -1) >= started
+        ):
+            return False
+        if online:
+            self._ble_offline.discard(did)
+        else:
+            self._ble_offline.add(did)
+        return True
+
+    def __stop_ble_refresh(self) -> None:
+        if self._ble_refresh_task:
+            self._ble_refresh_task.cancel()
+            self._ble_refresh_task = None
+
+    async def __refresh_ble_states_async(self) -> None:
+        """Check BLE availability without polling individual properties."""
+        while True:
+            await asyncio.sleep(BLE_STATE_REFRESH_INTERVAL)
+            try:
+                await self.__refresh_ble_status_async()
+            except Exception as err:  # pylint: disable=broad-exception-caught
+                _LOGGER.warning('refresh BLE states failed, %s', err)
+
+    async def __refresh_ble_status_async(self) -> None:
+        dids = [
+            did for did in self._device_list_cache
+            if did.startswith('blt.')
+            and self._device_list_cloud.get(did, {}).get('online') is not None]
+        if not dids:
+            return
+        started = self._main_loop.time()
+        devices = await self._http.get_devices_with_dids_async(dids=dids)
+        if not devices:
+            return
+        for did in dids:
+            online = devices.get(did, {}).get('online')
+            cloud = self._device_list_cloud.get(did, {})
+            if cloud.get('online') is None or not self.__accept_ble_status(
+                    did, online, started):
+                continue
+            cloud['online'] = online
+            self.__publish_device_state(did)
 
     def __request_refresh_cloud_devices(self, immediately=False) -> None:
         _LOGGER.debug(
@@ -1551,10 +1634,7 @@ class MIoTClient:
                 continue
             self.__update_device_msg_sub(did=did)
             state_old: Optional[bool] = info.get('online', None)
-            state_new: Optional[bool] = self.__check_device_state(
-                self._device_list_cloud.get(did, {}).get('online', None),
-                gw_state_new,
-                self._device_list_lan.get(did, {}).get('online', False))
+            state_new: Optional[bool] = self.__check_device_state(did)
             if state_old == state_new:
                 continue
             info['online'] = state_new
@@ -1576,10 +1656,7 @@ class MIoTClient:
             self.__update_device_msg_sub(did=did)
             state_old: Optional[bool] = self._device_list_cache[did].get(
                 'online', None)
-            state_new: Optional[bool] = self.__check_device_state(
-                self._device_list_cloud.get(did, {}).get('online', None),
-                info.get('online', False),
-                self._device_list_lan.get(did, {}).get('online', False))
+            state_new: Optional[bool] = self.__check_device_state(did)
             if state_old == state_new:
                 continue
             self._device_list_cache[did]['online'] = state_new
