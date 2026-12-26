@@ -1205,14 +1205,25 @@ class _SpecModify:
     def get_prop_name(self, siid: int, piid: int) -> Optional[str]:
         return self.__get_prop_item(siid=siid, piid=piid, key='name')
 
-    def get_prop_unit(self, siid: int, piid: int) -> Optional[str]:
-        return self.__get_prop_item(siid=siid, piid=piid, key='unit')
-
-    def get_prop_format(self, siid: int, piid: int) -> Optional[str]:
-        return self.__get_prop_item(siid=siid, piid=piid, key='format')
-
-    def get_prop_expr(self, siid: int, piid: int) -> Optional[str]:
-        return self.__get_prop_item(siid=siid, piid=piid, key='expr')
+    def apply_prop_conversion(self, prop: MIoTSpecProperty, *,
+                              cached: bool = False) -> None:
+        """Apply current conversions to fresh and previously parsed specs."""
+        if not self._selected:
+            return
+        rule = self._selected.get(f'prop.{prop.service.iid}.{prop.iid}')
+        if not rule:
+            return
+        # Mixed rules may also change the entity type or access rights.
+        # Leave those to a full refresh instead of applying only half a rule.
+        if cached and rule.keys() - {'unit', 'expr', 'format', 'value-range'}:
+            return
+        prop.unit = rule.get('unit') or prop.unit
+        prop.expr = rule.get('expr')
+        if rule.get('format'):
+            prop.format_ = rule['format']
+        value_range = rule.get('value-range')
+        if isinstance(value_range, list) and value_range:
+            prop.value_range = value_range
 
     def get_prop_icon(self, siid: int, piid: int) -> Optional[str]:
         return self.__get_prop_item(siid=siid, piid=piid, key='icon')
@@ -1222,14 +1233,6 @@ class _SpecModify:
         if not isinstance(access, list):
             return None
         return access
-
-    def get_prop_value_range(self, siid: int, piid: int) -> Optional[list]:
-        value_range = self.__get_prop_item(siid=siid,
-                                           piid=piid,
-                                           key='value-range')
-        if not isinstance(value_range, list):
-            return None
-        return value_range
 
     def get_prop_value_list(self, siid: int, piid: int) -> Optional[list]:
         value_list = self.__get_prop_item(siid=siid,
@@ -1342,7 +1345,13 @@ class MIoTSpecParser:
             cache_result = await self.__cache_get(urn=urn)
             if isinstance(cache_result, dict):
                 _LOGGER.debug('get from cache, %s', urn)
-                return MIoTSpecInstance.load(specs=cache_result)
+                instance = MIoTSpecInstance.load(specs=cache_result)
+                await self._spec_modify.set_spec_async(urn=urn)
+                for service in instance.services:
+                    for prop in service.properties:
+                        self._spec_modify.apply_prop_conversion(
+                            prop, cached=True)
+                return instance
         # Retry three times
         for index in range(3):
             try:
@@ -1522,11 +1531,7 @@ class MIoTSpecParser:
                         # bool without value-list.name
                         spec_prop.value_list = v_descriptions
                 # Prop modify
-                spec_prop.unit = self._spec_modify.get_prop_unit(
-                    siid=service['iid'],
-                    piid=property_['iid']) or spec_prop.unit
-                spec_prop.expr = self._spec_modify.get_prop_expr(
-                    siid=service['iid'], piid=property_['iid'])
+                self._spec_modify.apply_prop_conversion(spec_prop)
                 spec_prop.icon = self._spec_modify.get_prop_icon(
                     siid=service['iid'], piid=property_['iid'])
                 spec_service.properties.append(spec_prop)
@@ -1534,14 +1539,6 @@ class MIoTSpecParser:
                     siid=service['iid'], piid=property_['iid'])
                 if custom_access:
                     spec_prop.access = custom_access
-                custom_format = self._spec_modify.get_prop_format(
-                    siid=service['iid'], piid=property_['iid'])
-                if custom_format:
-                    spec_prop.format_ = custom_format
-                custom_range = self._spec_modify.get_prop_value_range(
-                    siid=service['iid'], piid=property_['iid'])
-                if custom_range:
-                    spec_prop.value_range = custom_range
                 custom_name = self._spec_modify.get_prop_name(
                     siid=service['iid'], piid=property_['iid'])
                 if custom_name:

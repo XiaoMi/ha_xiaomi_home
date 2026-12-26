@@ -4,12 +4,72 @@ import json
 import logging
 import random
 import time
+from unittest.mock import AsyncMock, patch
 from urllib.request import Request, urlopen
 import pytest
 
 _LOGGER = logging.getLogger(__name__)
 
 # pylint: disable=import-outside-toplevel, unused-argument
+
+
+@pytest.mark.github
+@pytest.mark.asyncio
+@pytest.mark.parametrize('model,siid,piid,expected,unit', [
+    ('outlet:0000A002:zimi-zncz01:2:0000C816', 3, 1, 12.34, None),
+    ('outlet:0000A002:zimi-zncz01:1:0000C816', 3, 1, 12.34, None),
+    ('outlet:0000A002:zimi-zncz01:2:0000C816', 3, 2, 1234, None),
+    ('outlet:0000A002:qmi-psv3:1:0000C816', 3, 3, 1234, 'mV'),
+    ('outlet:0000A002:qmi-psv3:1:0000C816', 3, 4, 1234, 'mA'),
+    ('outlet:0000A002:cuco-cp2d:1', 3, 2, 1234, 'mA'),
+    ('safe-box:0000A042:loock-v1:1', 5, 1, 1234, None),
+    ('outlet:0000A002:unlisted:1', 3, 1, 1234, None),
+])
+async def test_cached_conversions(test_lang, model, siid, piid, expected, unit):
+    """Use current numeric overrides offline without changing identity."""
+    from miot.miot_spec import MIoTSpecParser
+
+    urn = f'urn:miot-spec-v2:device:{model}'
+    prop = {
+        'iid': piid, 'type': 'property', 'name': 'original',
+        'description': '', 'access': ['read'], 'format': 'int',
+        'value_range': {'min': 0, 'max': 350000, 'step': 1},
+        'precision': 0, 'value_list': None, 'unit': None
+    }
+    cached = {
+        'urn': urn, 'name': 'device', 'description': '',
+        'description_trans': '',
+        'services': [{
+            'iid': siid, 'type': 'service', 'description': '',
+            'properties': [prop], 'events': [], 'actions': []
+        }]
+    }
+    storage = AsyncMock()
+    storage.load_async.side_effect = [
+        {'ts': int(time.time()), 'data': {}}, cached
+    ]
+    parser = MIoTSpecParser(lang=test_lang, storage=storage)
+    with patch('miot.miot_spec.MIoTHttp.get_json_async') as request:
+        await parser.init_async()
+        instance = await parser.parse(urn)
+        assert instance is not None
+        storage.load_async.side_effect = [instance.dump()]
+        restored = await parser.parse(urn)
+        assert restored is not None
+        assert restored.dump() == instance.dump()
+        request.assert_not_awaited()
+        storage.save_async.assert_not_awaited()
+    result = instance.services[0].properties[0]
+    assert result.name == 'original'
+    assert result.unit == unit
+    value = result.eval_expr(result.value_format('1234'))
+    assert result.value_precision(value) == expected
+    if expected == 12.34:
+        assert result.format_ is float
+        assert result.precision == 2
+        assert result.value_range.step == 0.01
+    assert prop['format'] == 'int'
+    assert prop['unit'] is None
 
 
 @pytest.mark.parametrize('urn', [

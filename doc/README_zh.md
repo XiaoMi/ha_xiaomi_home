@@ -378,7 +378,9 @@ siid、piid、eiid、aiid、value 均为十进制三位整数。
 }
 ```
 
-> 在 Home Assistant 中修改了 `custom_components/xiaomi_home/miot/specs` 路径下的任何文件（`spec_filter.yaml`、`spec_modify.yaml`、`multi_lang.json`等），需要在集成配置中更新实体转换规则才能生效。方法：[设置 > 设备与服务 > 已配置 > Xiaomi Home](https://my.home-assistant.io/redirect/integration/?domain=xiaomi_home) > 配置 > 更新实体转换规则
+> 如果 `spec_modify.yaml` 中某个属性的规则只包含 `unit`、`format`、`expr` 或 `value-range`，重启 Home Assistant 后，缓存中的该属性会采用新增或修改的换算值。历史数据不会重新计算。
+>
+> 删除规则或字段、修改同时包含其他字段的规则，或编辑 `custom_components/xiaomi_home/miot/specs` 下的其他文件后，请手动刷新完整规格。进入[设置 > 设备与服务 > 已配置 > Xiaomi Home](https://my.home-assistant.io/redirect/integration/?domain=xiaomi_home) > 配置 > 更新实体转换规则。
 
 ## 文档
 
