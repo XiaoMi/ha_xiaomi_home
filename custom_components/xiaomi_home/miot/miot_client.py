@@ -90,6 +90,7 @@ REFRESH_CLOUD_DEVICES_DELAY = 6
 REFRESH_CLOUD_DEVICES_RETRY_DELAY = 60
 REFRESH_GATEWAY_DEVICES_DELAY = 3
 REFRESH_SCENES_INTERVAL = 600
+SCENE_RPC_TIMEOUT = 12
 MANUAL_SCENE_ACTIVATION_TIMEOUT = 20
 REFRESH_SCENE_RETRY_DELAYS = (3, 15, 60, 300)
 SCENE_FAILURE_WARNING_DELAY = 120
@@ -727,14 +728,13 @@ class MIoTClient:
         group = calc_group_id(scene.owner_uid, scene.home_id)
         if home.get('group_id') != group or home.get('uid') != scene.owner_uid:
             return None
-        client = self._mips_local.get(group)
         route = self._scene_routes.get(group)
-        if (client and client.mips_state and route
-                and route.client is client and route.scene_ids is not None
-                and route.generation == client.connection_generation
+        if (route and route.scene_ids is not None
                 and scene.scene_id in route.scene_ids
-                and self._main_loop.time() < route.valid_until):
-            return client
+                and self._main_loop.time() < route.valid_until
+                and self.__is_current_gw_connection(
+                    group, route.client, route.generation)):
+            return route.client
         return None
 
     def manual_scene_route(self, key: str) -> Optional[str]:
@@ -760,11 +760,13 @@ class MIoTClient:
         """Notify observers and affected scene entities of a route change."""
         route.valid_until = (self._main_loop.time() + REFRESH_SCENES_INTERVAL
                              if scene_ids is not None else 0)
-        if route.scene_ids == scene_ids:
-            return
-        changed_ids = (route.scene_ids or frozenset()) ^ (
-            scene_ids or frozenset())
+        # Even equal lists belong to distinct reads. An older activation
+        # failure must not revoke the renewed list.
+        previous = route.scene_ids
         route.scene_ids = scene_ids
+        if previous == scene_ids:
+            return
+        changed_ids = (previous or frozenset()) ^ (scene_ids or frozenset())
         for key, handler in list(self._scene_state_subs.items()):
             scene = self._manual_scenes.get(key)
             if scene is None or (scene.scene_id in changed_ids
@@ -787,13 +789,22 @@ class MIoTClient:
         warned_at = None
         while (self._manual_scenes_enabled and self._ctrl_mode == CtrlMode.AUTO
                and self._scene_routes.get(group) is route
-               and self._mips_local.get(group) is route.client
-               and route.client.mips_state
+               and self.__is_current_gw_connection(
+                   group, route.client, route.generation)
                and any(home.get('group_id') == group for home in
                        self._entry_data['home_selected'].values())):
+            # Keep a confirmed route during renewal, never past its original
+            # expiry, even if the event loop woke up late.
+            timeout = SCENE_RPC_TIMEOUT
+            if route.scene_ids is not None:
+                remaining = route.valid_until - self._main_loop.time()
+                if remaining > 0:
+                    timeout = min(timeout, remaining)
+                else:
+                    self.__update_scene_route_ids(group, route, None)
             try:
                 ids = await asyncio.wait_for(
-                    route.client.get_action_group_list_async(), 12)
+                    route.client.get_action_group_list_async(), timeout)
                 if (not isinstance(ids, list) or any(
                         not isinstance(item, str) or not item.strip()
                         for item in ids)):
@@ -801,9 +812,8 @@ class MIoTClient:
             except (MIoTError, ClientError, TimeoutError, OSError, ValueError):
                 ids = None
             if (self._scene_routes.get(group) is not route
-                    or self._mips_local.get(group) is not route.client
-                    or not route.client.mips_state
-                    or route.generation != route.client.connection_generation):
+                    or not self.__is_current_gw_connection(
+                        group, route.client, route.generation)):
                 return
             self.__update_scene_route_ids(
                 group, route, frozenset(ids) if ids is not None
@@ -828,16 +838,14 @@ class MIoTClient:
                     _LOGGER.info('manual scene hub discovery recovered')
                 failed_since = warned_at = None
                 attempt = 0
-                delay = REFRESH_SCENES_INTERVAL
+                delay = REFRESH_SCENES_INTERVAL - SCENE_RPC_TIMEOUT
             try:
                 await asyncio.wait_for(route.refresh.wait(), delay)
                 route.refresh.clear()
+                self.__update_scene_route_ids(group, route, None)
                 await asyncio.sleep(REFRESH_SCENE_RETRY_DELAYS[0])
             except TimeoutError:
                 pass
-            # Eligibility expires before querying; failures cannot keep an
-            # indefinitely stale positive or negative list alive.
-            self.__update_scene_route_ids(group, route, None)
 
     def __request_scene_route_refresh(self, group: Optional[str]) -> None:
         if (not self._manual_scenes_enabled or self._ctrl_mode != CtrlMode.AUTO
@@ -914,7 +922,8 @@ class MIoTClient:
                             return valid_until
                         return 0
 
-                    timeout = min(12, deadline - self._main_loop.time())
+                    timeout = min(
+                        SCENE_RPC_TIMEOUT, deadline - self._main_loop.time())
                     if timeout <= 0:
                         raise MIoTClientError('scene_unavailable')
                     try:
@@ -1789,6 +1798,12 @@ class MIoTClient:
                 did, MIoTDeviceState.ONLINE if state_new
                 else MIoTDeviceState.OFFLINE, sub.handler_ctx)
         self.__request_show_devices_changed_notify()
+
+    def __is_current_gw_connection(
+        self, group_id: str, mips: MipsLocalClient, generation: int
+    ) -> bool:
+        return (self._mips_local.get(group_id) is mips and mips.mips_state
+                and mips.connection_generation == generation)
 
     @final
     async def __on_gw_device_list_changed(
