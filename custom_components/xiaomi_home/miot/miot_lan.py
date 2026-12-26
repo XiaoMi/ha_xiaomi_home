@@ -76,13 +76,6 @@ _LOGGER = logging.getLogger(__name__)
 
 
 @dataclass
-class _MIoTLanGetDevListData:
-    handler: Callable[[dict, Any], None]
-    handler_ctx: Any
-    timeout_ms: int
-
-
-@dataclass
 class _MIoTLanUnregisterBroadcastData:
     key: str
 
@@ -114,8 +107,7 @@ class _MIoTLanNetworkUpdateData:
 
 @dataclass
 class _MIoTLanRequestData:
-    msg_id: int
-    handler: Optional[Callable[[dict, Any], None]]
+    handler: Callable[[dict, Any], None]
     handler_ctx: Any
     timeout: Optional[asyncio.TimerHandle]
 
@@ -470,7 +462,7 @@ class MIoTLan:
     _scan_timer: Optional[asyncio.TimerHandle]
     _last_scan_interval: Optional[float]
     _msg_id_counter: int
-    _pending_requests: dict[int, _MIoTLanRequestData]
+    _pending_requests: dict[tuple[str, int], _MIoTLanRequestData]
     _device_msg_matcher: MIoTMatcher
     _device_state_sub_map: dict[str, _MIoTLanSubDeviceData]
     _reply_msg_buffer: dict[str, asyncio.TimerHandle]
@@ -883,30 +875,28 @@ class MIoTLan:
         if not self._init_done:
             return {}
 
-        def get_device_list_handler(msg: dict, fut: asyncio.Future):
-            self._main_loop.call_soon_threadsafe(
-                fut.set_result, msg)
-
-        fut: asyncio.Future = self._main_loop.create_future()
-        self._internal_loop.call_soon_threadsafe(
-            self.__get_dev_list,
-            _MIoTLanGetDevListData(
-                handler=get_device_list_handler,
-                handler_ctx=fut,
-                timeout_ms=timeout_ms))
+        fut = self._main_loop.create_future()
+        self._internal_loop.call_soon_threadsafe(self.__get_dev_list, fut)
         return await fut
+
+    @staticmethod
+    def __resolve_reply(msg: dict, fut: asyncio.Future) -> None:
+        """Check cancellation on the owning loop, after the thread hop."""
+        if not fut.done():
+            fut.set_result(msg)
 
     async def __call_api_async(
         self, did: str, msg: dict, timeout_ms: int = 10000
     ) -> dict:
-        def call_api_handler(msg: dict, fut: asyncio.Future):
-            self._main_loop.call_soon_threadsafe(
-                fut.set_result, msg)
-
-        fut: asyncio.Future = self._main_loop.create_future()
+        fut = self._main_loop.create_future()
         self._internal_loop.call_soon_threadsafe(
-            self.__call_api, did, msg, call_api_handler, fut, timeout_ms)
-        return await fut
+            self.__call_api, did, msg, fut, timeout_ms)
+        try:
+            return await fut
+        except asyncio.CancelledError:
+            if self._init_done:
+                self._internal_loop.call_soon_threadsafe(self.__cancel_api, fut)
+            raise
 
     async def __on_network_info_change_external_async(
         self,
@@ -981,45 +971,30 @@ class MIoTLan:
             did=did,
             offset=int(time.time())-device.offset)
 
-        return self.__make_request(
-            msg_id=in_msg['id'],
-            msg=self._write_buffer[0: msg_len],
-            if_name=device.if_name,
-            ip=device.ip,
-            handler=handler,
-            handler_ctx=handler_ctx,
-            timeout_ms=timeout_ms)
+        # Sending and handling inbound datagrams run on the same loop.
+        # A failed send or a one-way acknowledgement needs no pending entry.
+        sent = self.__sendto(
+            if_name=device.if_name, data=self._write_buffer[:msg_len],
+            address=device.ip, port=self.OT_PORT)
+        if handler is None:
+            return
+        if not sent:
+            self._main_loop.call_soon_threadsafe(
+                handler, {'code': MIoTErrorCode.CODE_UNAVAILABLE.value},
+                handler_ctx)
+            return
+        key = (did, in_msg['id'])
 
-    def __make_request(
-        self,
-        msg_id: int,
-        msg: bytearray,
-        if_name: str,
-        ip: str,
-        handler: Optional[Callable[[dict, Any], None]],
-        handler_ctx: Any = None,
-        timeout_ms: Optional[int] = None
-    ) -> None:
-        def request_timeout_handler(req_data: _MIoTLanRequestData):
-            self._pending_requests.pop(req_data.msg_id, None)
-            if req_data and req_data.handler:
-                req_data.handler({
-                    'code': MIoTErrorCode.CODE_TIMEOUT.value,
-                    'error': 'timeout'},
-                    req_data.handler_ctx)
+        def request_timeout_handler() -> None:
+            if req := self._pending_requests.pop(key, None):
+                self._main_loop.call_soon_threadsafe(
+                    req.handler, {'code': MIoTErrorCode.CODE_TIMEOUT.value,
+                                  'error': 'timeout'}, req.handler_ctx)
 
-        timer: Optional[asyncio.TimerHandle] = None
-        request_data = _MIoTLanRequestData(
-            msg_id=msg_id,
-            handler=handler,
-            handler_ctx=handler_ctx,
-            timeout=timer)
-        if timeout_ms:
-            timer = self._internal_loop.call_later(
-                timeout_ms/1000, request_timeout_handler, request_data)
-            request_data.timeout = timer
-        self._pending_requests[msg_id] = request_data
-        self.__sendto(if_name=if_name, data=msg, address=ip, port=self.OT_PORT)
+        timer = (self._internal_loop.call_later(
+            timeout_ms/1000, request_timeout_handler) if timeout_ms else None)
+        self._pending_requests[key] = _MIoTLanRequestData(
+            handler=handler, handler_ctx=handler_ctx, timeout=timer)
 
     def broadcast_device_state(self, did: str, state: dict) -> None:
         for handler in self._device_state_sub_map.values():
@@ -1036,26 +1011,27 @@ class MIoTLan:
         return self._msg_id_counter
 
     def __call_api(
-        self,
-        did: str,
-        msg: dict,
-        handler: Callable,
-        handler_ctx: Any,
-        timeout_ms: int = 10000
+        self, did: str, msg: dict, fut: asyncio.Future, timeout_ms: int
     ) -> None:
         try:
             self.send2device(
-                did=did,
-                msg={'from': 'ha.xiaomi_home', **msg},
-                handler=handler,
-                handler_ctx=handler_ctx,
+                did=did, msg={'from': 'ha.xiaomi_home', **msg},
+                handler=self.__resolve_reply, handler_ctx=fut,
                 timeout_ms=timeout_ms)
         except Exception as err:  # pylint: disable=broad-exception-caught
-            _LOGGER.error('send2device error, %s', err)
-            handler({
-                'code': MIoTErrorCode.CODE_INTERNAL_ERROR.value,
-                'error': str(err)},
-                handler_ctx)
+            _LOGGER.error('send2device error, %s', type(err).__name__)
+            self._main_loop.call_soon_threadsafe(
+                self.__resolve_reply,
+                {'code': MIoTErrorCode.CODE_INTERNAL_ERROR.value}, fut)
+
+    def __cancel_api(self, fut: asyncio.Future) -> None:
+        """Release a cancelled call on the LAN loop, even without a timeout."""
+        for key, req in self._pending_requests.items():
+            if req.handler_ctx is fut:
+                if req.timeout:
+                    req.timeout.cancel()
+                del self._pending_requests[key]
+                return
 
     def __sub_device_state(self, data: _MIoTLanSubDeviceData) -> None:
         self._device_state_sub_map[data.key] = data
@@ -1072,7 +1048,7 @@ class MIoTLan:
             del self._device_msg_matcher[data.key]
         _LOGGER.debug('lan unregister broadcast, %s', data.key)
 
-    def __get_dev_list(self, data: _MIoTLanGetDevListData) -> None:
+    def __get_dev_list(self, fut: asyncio.Future) -> None:
         dev_list = {
             device.did: {
                 'online': device.online,
@@ -1080,8 +1056,8 @@ class MIoTLan:
             }
             for device in self._lan_devices.values()
             if device.online}
-        data.handler(
-            dev_list, data.handler_ctx)
+        self._main_loop.call_soon_threadsafe(
+            self.__resolve_reply, dev_list, fut)
 
     def __update_devices(self, devices: dict[str, dict]) -> None:
         for did, info in devices.items():
@@ -1158,7 +1134,11 @@ class MIoTLan:
         for req_data in self._pending_requests.values():
             if req_data.timeout:
                 req_data.timeout.cancel()
-                req_data.timeout = None
+            if isinstance(req_data.handler_ctx, asyncio.Future):
+                self._main_loop.call_soon_threadsafe(
+                    self.__resolve_reply,
+                    {'code': MIoTErrorCode.CODE_UNAVAILABLE.value},
+                    req_data.handler_ctx)
         self._pending_requests.clear()
         for timer in self._reply_msg_buffer.values():
             timer.cancel()
@@ -1269,24 +1249,19 @@ class MIoTLan:
                 return
 
     def __message_handler(self, did: str, msg: dict) -> None:
-        if 'id' not in msg:
-            _LOGGER.warning('invalid message, no id, %s, %s', did, msg)
+        if not isinstance(msg, dict) or type(msg.get('id')) not in (int, str):
+            _LOGGER.warning('invalid LAN message id')
             return
-        # Reply
-        req: Optional[_MIoTLanRequestData] = (
-            self._pending_requests.pop(msg['id'], None))
-        if req:
-            if req.timeout:
-                req.timeout.cancel()
-                req.timeout = None
-            if req.handler is not None:
+        # Device-initiated messages have their own ID space.
+        if 'method' not in msg:
+            req = self._pending_requests.pop((did, msg['id']), None)
+            if req:
+                if req.timeout:
+                    req.timeout.cancel()
                 self._main_loop.call_soon_threadsafe(
                     req.handler, msg, req.handler_ctx)
             return
-        # Handle up link message
-        if 'method' not in msg or 'params' not in msg:
-            _LOGGER.debug(
-                'invalid message, no method or params, %s, %s', did, msg)
+        if 'params' not in msg:
             return
         # Filter dup message
         if self.__filter_dup_message(did, msg['id']):
@@ -1336,7 +1311,7 @@ class MIoTLan:
 
     def __sendto(
         self, if_name: Optional[str], data: bytes, address: str, port: int
-    ) -> None:
+    ) -> bool:
         if if_name is None:
             # Broadcast
             for if_n, sock in self._broadcast_socks.items():
@@ -1347,8 +1322,9 @@ class MIoTLan:
             sock = self._broadcast_socks.get(if_name, None)
             if not sock:
                 _LOGGER.error('invalid socket, %s', if_name)
-                return
+                return False
             sock.sendto(data, socket.MSG_DONTWAIT, (address, port))
+        return True
 
     def __scan_devices(self) -> None:
         if self._scan_timer:
