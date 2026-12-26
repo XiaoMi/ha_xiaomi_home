@@ -15,24 +15,26 @@ _LOGGER = logging.getLogger(__name__)
 
 @pytest.mark.github
 @pytest.mark.asyncio
-@pytest.mark.parametrize('model,siid,piid,expected,unit', [
-    ('outlet:0000A002:zimi-zncz01:2:0000C816', 3, 1, 12.34, None),
-    ('outlet:0000A002:zimi-zncz01:1:0000C816', 3, 1, 12.34, None),
-    ('outlet:0000A002:zimi-zncz01:2:0000C816', 3, 2, 1234, None),
-    ('outlet:0000A002:qmi-psv3:1:0000C816', 3, 3, 1234, 'mV'),
-    ('outlet:0000A002:qmi-psv3:1:0000C816', 3, 4, 1234, 'mA'),
-    ('outlet:0000A002:cuco-cp2d:1', 3, 2, 1234, 'mA'),
-    ('safe-box:0000A042:loock-v1:1', 5, 1, 1234, None),
-    ('outlet:0000A002:unlisted:1', 3, 1, 1234, None),
+@pytest.mark.parametrize('model,siid,piid,raw,expected,unit,step', [
+    ('outlet:0000A002:zimi-zncz01:2:0000C816', 3, 1, 1234, 12.34, None, 0.01),
+    ('outlet:0000A002:zimi-zncz01:1:0000C816', 3, 1, 1234, 12.34, None, 0.01),
+    ('outlet:0000A002:zimi-zncz01:2:0000C816', 3, 2, 1234, 1234, None, 1),
+    ('outlet:0000A002:qmi-psv3:1:0000C816', 3, 3, 230000, 230000, 'mV', 1),
+    ('outlet:0000A002:qmi-psv3:1:0000C816', 3, 4, 1234, 1234, 'mA', 1),
+    ('outlet:0000A002:cuco-cp2d:1', 3, 2, 34, 34, 'mA', 1),
+    ('air-monitor:0000A008:cgllc-cgd1st:1', 3, 7, 23.46, 23.5, None, 0.1),
+    ('safe-box:0000A042:loock-v1:1', 5, 1, 1, 1, None, 1),
+    ('outlet:0000A002:unlisted:1', 3, 1, 1234, 1234, None, 1),
 ])
-async def test_cached_conversions(test_lang, model, siid, piid, expected, unit):
+async def test_cached_conversions(test_lang, model, siid, piid, raw, expected,
+                                  unit, step):
     """Use current numeric overrides offline without changing identity."""
     from miot.miot_spec import MIoTSpecParser
 
     urn = f'urn:miot-spec-v2:device:{model}'
     prop = {
         'iid': piid, 'type': 'property', 'name': 'original',
-        'description': '', 'access': ['read'], 'format': 'int',
+        'description': '', 'access': ['read'], 'format': type(raw).__name__,
         'value_range': {'min': 0, 'max': 350000, 'step': 1},
         'precision': 0, 'value_list': None, 'unit': None
     }
@@ -62,13 +64,11 @@ async def test_cached_conversions(test_lang, model, siid, piid, expected, unit):
     result = instance.services[0].properties[0]
     assert result.name == 'original'
     assert result.unit == unit
-    value = result.eval_expr(result.value_format('1234'))
+    assert result.format_ is type(expected)
+    assert result.value_range.step == step
+    value = result.eval_expr(result.value_format(str(raw)))
     assert result.value_precision(value) == expected
-    if expected == 12.34:
-        assert result.format_ is float
-        assert result.precision == 2
-        assert result.value_range.step == 0.01
-    assert prop['format'] == 'int'
+    assert prop['format'] == type(raw).__name__
     assert prop['unit'] is None
 
 
