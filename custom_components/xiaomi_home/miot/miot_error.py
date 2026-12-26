@@ -110,6 +110,10 @@ class MIoTMipsError(MIoTError):
     ...
 
 
+class MIoTMipsRequestNotQueuedError(MIoTMipsError):
+    """The local request stopped before entering the worker queue."""
+
+
 class MIoTDeviceError(MIoTError):
     ...
 
