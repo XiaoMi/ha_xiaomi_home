@@ -376,9 +376,9 @@ Example:
 }
 ```
 
-> When Home Assistant restarts, cached properties pick up new or changed values in `spec_modify.yaml` if the property rule contains only `unit`, `format`, `expr` or `value-range`. This does not recalculate historical data.
+> After Home Assistant restarts, cached properties pick up changes to rules in `spec_modify.yaml` that contain only `unit`, `format`, `expr` or `value-range`. A full parse now saves the original conversion fields alongside the effective values. Removing a field or the entire rule then restores the original values on the next restart, even offline. Historical data is unchanged.
 >
-> If you remove a rule or field, change a mixed rule, or edit other files in `custom_components/xiaomi_home/miot/specs`, refresh the full spec from [Settings > Devices & services > Configured > Xiaomi Home](https://my.home-assistant.io/redirect/integration/?domain=xiaomi_home) > CONFIGURE > Update entity conversion rules.
+> Older caches may have lost the original values. If a removed override persists, refresh the spec once from [Settings > Devices & services > Configured > Xiaomi Home](https://my.home-assistant.io/redirect/integration/?domain=xiaomi_home) > CONFIGURE > Update entity conversion rules. Also refresh after changing rules that include other fields or editing other files in `custom_components/xiaomi_home/miot/specs`.
 
 ## Documents
 

@@ -378,9 +378,9 @@ siid、piid、eiid、aiid、value 均为十进制三位整数。
 }
 ```
 
-> 如果 `spec_modify.yaml` 中某个属性的规则只包含 `unit`、`format`、`expr` 或 `value-range`，重启 Home Assistant 后，缓存中的该属性会采用新增或修改的换算值。历史数据不会重新计算。
+> 如果 `spec_modify.yaml` 中某个属性的规则只包含 `unit`、`format`、`expr` 或 `value-range`，重启 Home Assistant 后，缓存中的该属性会采用当前换算规则。完整解析规格时会同时保存换算前的字段和生效值。之后删除单个字段或整条规则，重启后即可离线恢复原值，历史数据保持不变。
 >
-> 删除规则或字段、修改同时包含其他字段的规则，或编辑 `custom_components/xiaomi_home/miot/specs` 下的其他文件后，请手动刷新完整规格。进入[设置 > 设备与服务 > 已配置 > Xiaomi Home](https://my.home-assistant.io/redirect/integration/?domain=xiaomi_home) > 配置 > 更新实体转换规则。
+> 旧缓存可能已丢失原值。如果删除规则后旧换算仍然生效，请进入[设置 > 设备与服务 > 已配置 > Xiaomi Home](https://my.home-assistant.io/redirect/integration/?domain=xiaomi_home) > 配置 > 更新实体转换规则，刷新一次完整规格。修改含有其他字段的规则，或编辑 `custom_components/xiaomi_home/miot/specs` 下的其他文件后，也需要完整刷新。
 
 ## 文档
 

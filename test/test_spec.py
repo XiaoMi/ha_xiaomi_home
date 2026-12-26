@@ -72,6 +72,76 @@ async def test_cached_conversions(test_lang, model, siid, piid, raw, expected,
     assert prop['unit'] is None
 
 
+@pytest.mark.github
+@pytest.mark.asyncio
+@pytest.mark.parametrize('with_range', [True, False])
+async def test_cached_rule_changes(tmp_path, test_lang, with_range):
+    """An offline restart can change or remove a conversion after refresh."""
+    from miot.miot_spec import MIoTSpecParser
+    from miot.miot_storage import MIoTStorage
+
+    urn = 'urn:miot-spec-v2:device:outlet:0000A002:example:1'
+    prop = {
+        'iid': 1, 'type': 'urn:miot-spec-v2:property:power:0000000A:example:1',
+        'description': 'Power', 'format': 'uint16', 'unit': 'watt',
+        'access': ['read']
+    }
+    if with_range:
+        prop['value-range'] = [0, 5000, 100]
+    spec = {
+        'type': urn, 'description': 'Outlet', 'services': [{
+            'iid': 3, 'description': 'Power', 'properties': [prop],
+            'type': 'urn:miot-spec-v2:service:power:00000001:example:1'
+        }]
+    }
+    storage = MIoTStorage(str(tmp_path))
+    await storage.save_async('miot_specs', 'spec_std_lib',
+                             {'ts': int(time.time()), 'data': {}})
+    path = tmp_path / 'spec_modify.yaml'
+
+    async def load(rules):
+        path.write_text(json.dumps(rules), encoding='utf-8')
+        parser = MIoTSpecParser(lang=test_lang, storage=storage)
+        with patch('miot.miot_spec._SpecModify._SPEC_MODIFY_FILE', str(path)):
+            await parser.init_async()
+        instance = await parser.parse(urn)
+        assert instance is not None
+        return instance.services[0].properties[0]
+
+    with patch('miot.miot_spec.MIoTHttp.get_json_async',
+               side_effect=[spec, {'data': {}}]):
+        first = await load({urn: {'prop.3.1': {
+            'format': 'float', 'unit': 'kW', 'expr': 'src_value / 1000',
+            'value-range': [0, 5, 0.001]
+        }}})
+    assert first.value_precision(first.eval_expr(1234)) == 1.234
+
+    with (patch('miot.miot_spec.MIoTHttp.get_json_async') as request,
+          patch.object(storage, 'save_async') as save):
+        changed = await load({urn: {'prop.3.1': {'value-range': [0, 5000, 1]}}})
+        assert changed.unit == 'watt'
+        assert changed.format_ is int
+        assert changed.expr is None
+        assert changed.value_precision(1234) == 1234
+
+        original = await load({})
+        assert original.unit == 'watt'
+        assert original.format_ is int
+        assert original.expr is None
+        if with_range:
+            assert original.value_range.step == 100
+            assert original.value_precision(1234) == 1200
+            assert original.precision == 0
+        else:
+            assert original.value_range is None
+            assert original.precision == 1
+        # A failed rules load must not silently undo the last conversion.
+        invalid = await load(None)
+        assert invalid.dump() == first.dump()
+        request.assert_not_awaited()
+        save.assert_not_awaited()
+
+
 @pytest.mark.parametrize('urn', [
     'urn:miot-spec-v2:device:gateway:0000A019:xiaomi-hub1:3',
     'urn:miot-spec-v2:device:light:0000A001:mijia-group3:3:0000C802',
