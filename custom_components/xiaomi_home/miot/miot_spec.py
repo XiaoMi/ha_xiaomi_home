@@ -1171,7 +1171,6 @@ class _SpecModify:
         if isinstance(self._data, dict):
             return
         modify_data = None
-        self._data = {}
         self._selected = None
         try:
             modify_data = await self._main_loop.run_in_executor(
@@ -1196,23 +1195,50 @@ class _SpecModify:
         self._selected = None
 
     async def set_spec_async(self, urn: str) -> None:
-        if not self._data:
-            return
-        self._selected = self._data.get(urn, None)
+        self._selected = self._data.get(urn) if self._data else None
         if isinstance(self._selected, str):
             return await self.set_spec_async(urn=self._selected)
 
     def get_prop_name(self, siid: int, piid: int) -> Optional[str]:
         return self.__get_prop_item(siid=siid, piid=piid, key='name')
 
-    def get_prop_unit(self, siid: int, piid: int) -> Optional[str]:
-        return self.__get_prop_item(siid=siid, piid=piid, key='unit')
-
-    def get_prop_format(self, siid: int, piid: int) -> Optional[str]:
-        return self.__get_prop_item(siid=siid, piid=piid, key='format')
-
-    def get_prop_expr(self, siid: int, piid: int) -> Optional[str]:
-        return self.__get_prop_item(siid=siid, piid=piid, key='expr')
+    def apply_prop_conversion(self, prop: MIoTSpecProperty, sources: dict, *,
+                              cached: bool = False) -> None:
+        """Rebuild numeric overrides from the pre-conversion values."""
+        # An unreadable rules file is not an instruction to remove overrides.
+        if self._data is None:
+            return
+        key = f'prop.{prop.service.iid}.{prop.iid}'
+        rule = (self._selected or {}).get(key, {})
+        if not rule and key not in sources:
+            return
+        # Mixed rules may also change the entity type or access rights.
+        # Leave those to a full refresh instead of applying only half a rule.
+        mixed = rule.keys() - {'unit', 'expr', 'format', 'value-range'}
+        if cached and mixed:
+            return
+        if cached and key in sources:
+            source = sources[key]
+            prop.unit = source['unit']
+            prop.format_ = source['format']
+            prop.value_range = source['value_range']
+            prop.precision = source['precision']
+        elif not cached and not mixed:
+            # Keep the effective properties readable by older versions.
+            sources[key] = {
+                'unit': prop.unit,
+                'format': prop.format_.__name__,
+                'value_range': (prop.value_range.dump()
+                                if prop.value_range else None),
+                'precision': prop.precision
+            }
+        prop.unit = rule.get('unit') or prop.unit
+        prop.expr = rule.get('expr')
+        if rule.get('format'):
+            prop.format_ = rule['format']
+        value_range = rule.get('value-range')
+        if isinstance(value_range, list) and value_range:
+            prop.value_range = value_range
 
     def get_prop_icon(self, siid: int, piid: int) -> Optional[str]:
         return self.__get_prop_item(siid=siid, piid=piid, key='icon')
@@ -1222,14 +1248,6 @@ class _SpecModify:
         if not isinstance(access, list):
             return None
         return access
-
-    def get_prop_value_range(self, siid: int, piid: int) -> Optional[list]:
-        value_range = self.__get_prop_item(siid=siid,
-                                           piid=piid,
-                                           key='value-range')
-        if not isinstance(value_range, list):
-            return None
-        return value_range
 
     def get_prop_value_list(self, siid: int, piid: int) -> Optional[list]:
         value_list = self.__get_prop_item(siid=siid,
@@ -1342,7 +1360,14 @@ class MIoTSpecParser:
             cache_result = await self.__cache_get(urn=urn)
             if isinstance(cache_result, dict):
                 _LOGGER.debug('get from cache, %s', urn)
-                return MIoTSpecInstance.load(specs=cache_result)
+                instance = MIoTSpecInstance.load(specs=cache_result)
+                await self._spec_modify.set_spec_async(urn=urn)
+                sources = cache_result.get('conversion_sources', {})
+                for service in instance.services:
+                    for prop in service.properties:
+                        self._spec_modify.apply_prop_conversion(
+                            prop, sources, cached=True)
+                return instance
         # Retry three times
         for index in range(3):
             try:
@@ -1438,6 +1463,7 @@ class MIoTSpecParser:
                     for event in service['events']:
                         event['need_filter'] = False
                 urn_service_instance.append(service)
+        sources: dict = {}
         # Parse services
         for service in urn_service_instance:
             if ('iid' not in service or 'type' not in service or
@@ -1522,11 +1548,7 @@ class MIoTSpecParser:
                         # bool without value-list.name
                         spec_prop.value_list = v_descriptions
                 # Prop modify
-                spec_prop.unit = self._spec_modify.get_prop_unit(
-                    siid=service['iid'],
-                    piid=property_['iid']) or spec_prop.unit
-                spec_prop.expr = self._spec_modify.get_prop_expr(
-                    siid=service['iid'], piid=property_['iid'])
+                self._spec_modify.apply_prop_conversion(spec_prop, sources)
                 spec_prop.icon = self._spec_modify.get_prop_icon(
                     siid=service['iid'], piid=property_['iid'])
                 spec_service.properties.append(spec_prop)
@@ -1534,14 +1556,6 @@ class MIoTSpecParser:
                     siid=service['iid'], piid=property_['iid'])
                 if custom_access:
                     spec_prop.access = custom_access
-                custom_format = self._spec_modify.get_prop_format(
-                    siid=service['iid'], piid=property_['iid'])
-                if custom_format:
-                    spec_prop.format_ = custom_format
-                custom_range = self._spec_modify.get_prop_value_range(
-                    siid=service['iid'], piid=property_['iid'])
-                if custom_range:
-                    spec_prop.value_range = custom_range
                 custom_name = self._spec_modify.get_prop_name(
                     siid=service['iid'], piid=property_['iid'])
                 if custom_name:
@@ -1620,5 +1634,8 @@ class MIoTSpecParser:
                 spec_service.actions.append(spec_action)
             spec_instance.services.append(spec_service)
 
-        await self.__cache_set(urn=urn, data=spec_instance.dump())
+        cache = spec_instance.dump()
+        if sources:
+            cache['conversion_sources'] = sources
+        await self.__cache_set(urn=urn, data=cache)
         return spec_instance

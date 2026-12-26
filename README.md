@@ -376,7 +376,9 @@ Example:
 }
 ```
 
-> If you edit any files in the `custom_components/xiaomi_home/miot/specs` directory (`spec_filter.yaml`, `spec_modify.yaml`, `multi_lang.json`, etc.) in your Home Assistant, you need to update the entity conversion rule in the integration's CONFIGURE page to take effect. Method: [Settings > Devices & services > Configured > Xiaomi Home](https://my.home-assistant.io/redirect/integration/?domain=xiaomi_home) > CONFIGURE > Update entity conversion rules
+> After Home Assistant restarts, cached properties pick up changes to rules in `spec_modify.yaml` that contain only `unit`, `format`, `expr` or `value-range`. A full parse now saves the original conversion fields alongside the effective values. Removing a field or the entire rule then restores the original values on the next restart, even offline. Historical data is unchanged.
+>
+> Older caches may have lost the original values. If a removed override persists, refresh the spec once from [Settings > Devices & services > Configured > Xiaomi Home](https://my.home-assistant.io/redirect/integration/?domain=xiaomi_home) > CONFIGURE > Update entity conversion rules. Also refresh after changing rules that include other fields or editing other files in `custom_components/xiaomi_home/miot/specs`.
 
 ## Documents
 
