@@ -291,6 +291,12 @@ property instance name 下的 entity 表示转换后的实体，取值为 entiti
 
 event instance name 下的值表示转换后实体所用的 `_attr_device_class` 。
 
+#### 领普 ES1 距离分段
+
+显示非标准属性时，`linp.sensor_occupy.hb01` 会保留原数值实体，并提供默认停用的「距离分段（米）」文本实体。可在设备页单独启用。每次保存都会一次性覆盖全部 8 段设置。
+
+用英文逗号分隔多个区间，例如 `0-1.5, 3-4.5`。可用的分界点为 0、0.8、1.5、2.3、3、3.8、4.5、5.3、6 米。输入 `0-6` 表示全选，`none` 表示全部清除。修改可能影响有人、无人自动化。
+
 ### MIoT-Spec-V2 过滤规则
 
 `spec_filter.yaml` 用于过滤掉不需要的 MIoT-Spec-V2 实例，过滤掉的实例不会转换成 Home Assistant 实体。

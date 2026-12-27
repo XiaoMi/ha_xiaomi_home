@@ -289,6 +289,12 @@ The conversion follows `SPEC_EVENT_TRANS_MAP`.
 
 The value of the event instance name indicates `_attr_device_class` of the Home Assistant entity to be created.
 
+#### Linptech ES1 distance zones
+
+When non-standard properties are visible, `linp.sensor_occupy.hb01` offers an optional **Distance zones (m)** text entity alongside the original number. Enable it on the device page. Each edit replaces all eight zone bits in one write.
+
+Enter ranges such as `0-1.5, 3-4.5` using the boundaries `0, 0.8, 1.5, 2.3, 3, 3.8, 4.5, 5.3, 6` in metres. Use `0-6` for all bits set or `none` to clear them. Changes may affect presence automations.
+
 ### MIoT-Spec-V2 Filter
 
 `spec_filter.yaml` is used to filter out the MIoT-Spec-V2 instance that will not be converted to Home Assistant entity.
