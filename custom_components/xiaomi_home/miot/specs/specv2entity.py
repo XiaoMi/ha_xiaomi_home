@@ -594,6 +594,7 @@ SPEC_PROP_TRANS_MAP: dict = {
             'device_class': BinarySensorDeviceClass.MOISTURE,
             'entity': 'binary_sensor'
         },
+        'submersion-state-top': 'submersion-state',
         'contact-state': {
             'device_class': BinarySensorDeviceClass.DOOR,
             'entity': 'binary_sensor'
