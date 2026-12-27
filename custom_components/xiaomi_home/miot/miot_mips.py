@@ -721,6 +721,8 @@ class _MipsClient(ABC):
 
     def __mips_sub_internal_pending_handler(self, ctx: Any) -> None:
         if not self._mqtt or not self._mqtt.is_connected():
+            # The callback has run; allow scheduling again after reconnect.
+            self._mips_sub_pending_timer = None
             _LOGGER.error(
                 'mips sub internal pending, but mqtt is None or disconnected')
             return
