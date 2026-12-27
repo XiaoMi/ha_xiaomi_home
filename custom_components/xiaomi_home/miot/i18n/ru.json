@@ -1,4 +1,13 @@
 {
+    "sensor": {
+        "s400": {
+            "weight": "Вес",
+            "heart_rate": "Пульс",
+            "impedance_high": "Высокочастотный импеданс",
+            "impedance_low": "Низкочастотный импеданс",
+            "profile_id": "Идентификатор профиля"
+        }
+    },
     "config": {
         "other": {
             "devices": "устройства",

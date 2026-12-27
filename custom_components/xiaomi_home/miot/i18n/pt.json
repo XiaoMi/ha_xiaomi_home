@@ -1,4 +1,13 @@
 {
+    "sensor": {
+        "s400": {
+            "weight": "Peso",
+            "heart_rate": "Frequência cardíaca",
+            "impedance_high": "Impedância de alta frequência",
+            "impedance_low": "Impedância de baixa frequência",
+            "profile_id": "ID do perfil"
+        }
+    },
     "config": {
         "other": {
             "devices": "dispositivos",

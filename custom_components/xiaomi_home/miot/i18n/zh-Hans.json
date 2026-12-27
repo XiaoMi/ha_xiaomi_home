@@ -1,4 +1,13 @@
 {
+    "sensor": {
+        "s400": {
+            "weight": "体重",
+            "heart_rate": "心率",
+            "impedance_high": "高频阻抗",
+            "impedance_low": "低频阻抗",
+            "profile_id": "用户编号"
+        }
+    },
     "config": {
         "other": {
             "devices": "个设备",

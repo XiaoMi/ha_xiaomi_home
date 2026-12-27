@@ -1,4 +1,13 @@
 {
+    "sensor": {
+        "s400": {
+            "weight": "Ağırlık",
+            "heart_rate": "Kalp atış hızı",
+            "impedance_high": "Yüksek frekanslı empedans",
+            "impedance_low": "Düşük frekanslı empedans",
+            "profile_id": "Profil kimliği"
+        }
+    },
     "config": {
         "other": {
             "devices": "Cihazlar",
