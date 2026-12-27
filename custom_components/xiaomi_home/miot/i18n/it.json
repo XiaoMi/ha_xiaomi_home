@@ -106,6 +106,11 @@
             "device_exec_error": "Errore di esecuzione"
         }
     },
+    "text": {
+        "linp": {
+            "distance_zones": "Intervalli di distanza (m)"
+        }
+    },
     "error": {
         "common": {
             "-10000": "Errore sconosciuto",

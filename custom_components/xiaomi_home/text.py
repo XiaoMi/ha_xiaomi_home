@@ -50,13 +50,15 @@ import logging
 from typing import Any, Optional
 
 from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.components.text import TextEntity
 from homeassistant.util import yaml
-from homeassistant.exceptions import HomeAssistantError
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 
 from .miot.const import DOMAIN
+from .miot.specs.distance import ZONE_EDGES, format_zones, parse_zones
 from .miot.miot_spec import MIoTSpecAction, MIoTSpecProperty
 from .miot.miot_device import MIoTActionEntity, MIoTDevice, MIoTPropertyEntity
 
@@ -75,6 +77,15 @@ async def async_setup_entry(
     for miot_device in device_list:
         for prop in miot_device.prop_list.get('text', []):
             new_entities.append(Text(miot_device=miot_device, spec=prop))
+
+        if (miot_device.spec_instance.urn ==
+                'urn:miot-spec-v2:device:occupancy-sensor:0000A0BF:'
+                'linp-hb01:2:0000C824'):
+            # Respect the non-standard property filter and keep the number.
+            for prop in miot_device.prop_list.get('number', []):
+                if ((prop.service.iid, prop.iid) == (3, 2)
+                        and prop.name == 'shielding-distance'):
+                    new_entities.append(DistanceZones(miot_device, prop))
 
         if miot_device.miot_client.action_debug:
             for action in miot_device.action_list.get('notify', []):
@@ -102,6 +113,38 @@ class Text(MIoTPropertyEntity, TextEntity):
     async def async_set_value(self, value: str) -> None:
         """Set the text value."""
         await self.set_property_async(value=value)
+
+
+class DistanceZones(MIoTPropertyEntity, TextEntity):
+    """Edit all eight ES1 distance zones in one property write."""
+
+    _attr_entity_category = EntityCategory.CONFIG
+    _attr_entity_registry_enabled_default = False
+    _attr_extra_state_attributes = {'zone_boundaries_m': ZONE_EDGES}
+
+    def __init__(self, miot_device: MIoTDevice, spec: MIoTSpecProperty) -> None:
+        super().__init__(miot_device=miot_device, spec=spec)
+        self._attr_unique_id += '_zones'
+        self._attr_name = miot_device.miot_client.miot_i18n.translate(
+            key='text.linp.distance_zones')
+
+    @property
+    def native_value(self) -> Optional[str]:
+        """Show unknown until the device has reported a valid mask."""
+        if self._value is None or not 0 <= self._value <= 255:
+            return None
+        return format_zones(self._value)
+
+    async def async_set_value(self, value: str) -> None:
+        """Reject unsupported boundaries before writing to the device."""
+        try:
+            mask = parse_zones(value)
+        except ValueError as err:
+            edges = ', '.join(ZONE_EDGES)
+            raise ServiceValidationError(
+                'Use ranges such as 0-1.5, 3-4.5 or none. '
+                f'Valid boundaries (m): {edges}') from err
+        await self.set_property_async(value=mask)
 
 
 class ActionText(MIoTActionEntity, TextEntity):
