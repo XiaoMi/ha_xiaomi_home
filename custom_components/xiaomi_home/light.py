@@ -245,6 +245,25 @@ class Light(MIoTServiceEntity, LightEntity):
             map_=self._mode_map,
             key=self.get_prop_value(prop=self._prop_mode))
 
+    @property
+    def color_mode(self) -> Optional[ColorMode]:
+        """Return the color mode based on the current mode/effect."""
+        if self._prop_mode is not None and self._mode_map:
+            effect = self.get_map_value(
+                map_=self._mode_map,
+                key=self.get_prop_value(prop=self._prop_mode))
+            if (
+                effect == 'Day'
+                and ColorMode.COLOR_TEMP in self._attr_supported_color_modes
+            ):
+                return ColorMode.COLOR_TEMP
+            if (
+                effect == 'Color'
+                and ColorMode.RGB in self._attr_supported_color_modes
+            ):
+                return ColorMode.RGB
+        return self._attr_color_mode
+
     async def async_turn_on(self, **kwargs) -> None:
         """Turn the light on.
 
