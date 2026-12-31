@@ -104,6 +104,7 @@ class Vacuum(MIoTServiceEntity, StateVacuumEntity):
     _action_identify: Optional[MIoTSpecAction]
 
     _status_map: Optional[dict[int, str]]
+    _status_name_map: Optional[dict[int, str]]
     _fan_level_map: Optional[dict[int, str]]
 
     _device_name: str
@@ -128,6 +129,7 @@ class Vacuum(MIoTServiceEntity, StateVacuumEntity):
         self._action_stop_and_gocharge = None
         self._action_identify = None
         self._status_map = None
+        self._status_name_map = None
         self._fan_level_map = None
 
         # properties
@@ -138,6 +140,14 @@ class Vacuum(MIoTServiceEntity, StateVacuumEntity):
                                   self.entity_id)
                     continue
                 self._status_map = prop.value_list.to_map()
+                self._status_name_map = {
+                    item.value: item.name
+                    for item in prop.value_list.items
+                    if isinstance(item.value, int)
+                    and not isinstance(item.value, bool)
+                    and isinstance(item.name, str)
+                    and item.name
+                }
                 self._attr_supported_features |= VacuumEntityFeature.STATE
                 self._prop_status = prop
                 for item in prop.value_list.items:
@@ -252,6 +262,30 @@ class Vacuum(MIoTServiceEntity, StateVacuumEntity):
         return self.get_map_value(
             map_=self._fan_level_map,
             key=self.get_prop_value(prop=self._prop_fan_level))
+
+    @property
+    def extra_state_attributes(self) -> Optional[dict[str, Any]]:
+        """Expose raw MIoT status code and normalized spec key."""
+        if not self.available or self._prop_status is None:
+            return None
+        raw = self.get_prop_value(prop=self._prop_status)
+        if raw is None or isinstance(raw, bool):
+            return None
+        if isinstance(raw, int):
+            status_code = raw
+        elif isinstance(raw, str):
+            raw_str = raw.strip()
+            if not raw_str or not re.fullmatch(r'-?[0-9]+', raw_str):
+                return None
+            status_code = int(raw_str)
+        else:
+            return None
+        attrs: dict[str, Any] = {'miot_status_code': status_code}
+        if self._status_name_map is not None:
+            status_key = self._status_name_map.get(status_code)
+            if isinstance(status_key, str) and status_key:
+                attrs['miot_status_key'] = status_key
+        return attrs
 
     if HA_CORE_HAS_ACTIVITY:
 
